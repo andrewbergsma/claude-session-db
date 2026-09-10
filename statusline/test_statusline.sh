@@ -99,21 +99,42 @@ echo "statusline replay: $script"
 #              sample                              expected status-row pattern
 assert_sample 01-no-context-window.json          '^—k / 200k  \(1f2e3d4c\)$'
 assert_sample 02-first-turn-nulls.json           '^0k / 200k  \(9c799c1b\)$'
-assert_sample 03-normal-turn-5m-warm.json        '^64k / 200k  W 88k · exp [0-9]{2}:[0-9]{2} · 94% hit  high  \(a1b2c3d4\)$'
-assert_sample 04-1m-window-1h-warm.json          '^316k / 1000k  W 352k · exp [0-9]{2}:[0-9]{2} · 91% hit 2 miss  high  \(9c799c1b\)$'
+assert_sample 03-normal-turn-5m-warm.json        '^64k / 200k  W 88k · exp [0-9]{2}:[0-9]{2} · 94% hit  \$0\.4  high  \(a1b2c3d4\)$'
+assert_sample 04-1m-window-1h-warm.json          '^316k / 1000k  W 352k · exp [0-9]{2}:[0-9]{2} · 91% hit 2 miss  \$4\.1  high  \(9c799c1b\)$'
 assert_sample 05-near-full-1m.json               '^942k / 1000k  W 1\.2M · exp [0-9]{2}:[0-9]{2} · 88% hit 7 miss  max  \(deadbeef\)$'
 assert_sample 06-post-compact.json               '^0k / 200k  W 210k · cold · 87% hit 1 miss  medium  \(c0mpac7e\)$'
 assert_sample 07-derive-from-current-usage.json  '^180k / 200k  \(derive01\)$'
 assert_sample 08-resumed-no-prompt-cache.json    '^0k / 200k  high  \(resum3d0\)$'
 assert_sample 09-legacy-transcript-fallback.json '^157k / 200k  R 153k · W 4k  \(1eg4cy00\)$'
-assert_sample 10-rate-limits-spend-limit.json    '^150k / 1000k  W 180k · exp [0-9]{2}:[0-9]{2} · 97% hit  high  \(rl1m1t50\)$'
+assert_sample 10-rate-limits-spend-limit.json    '^150k / 1000k  W 180k · exp [0-9]{2}:[0-9]{2} · 97% hit  \$2\.5  high  \(rl1m1t50\)$'
 assert_sample 11-malformed.json                  '^—k / 200k$'
 # Transcript sums win over the payload's cache_write_tokens (999999): msg_A's
 # two block lines count once, the sidechain, malformed and still-being-written
 # lines not at all.
-assert_sample 12-session-totals.json             '^64k / 200k  R 205k · W 7k · exp [0-9]{2}:[0-9]{2} · 95% hit  high  \(t0ta1s00\)$'
+assert_sample 12-session-totals.json             '^64k / 200k  R 205k · W 7k · exp [0-9]{2}:[0-9]{2} · 95% hit  \$0\.4  high  \(t0ta1s00\)$'
+# Cost flag: whole dollars from $10, ⚠ at the alert threshold. No rate on a
+# first render — there is no history to measure it over yet.
+assert_sample 13-cost-warn.json                  '^64k / 200k  W 88k · exp [0-9]{2}:[0-9]{2} · 94% hit  \$83  high  \(c0stwarn\)$'
+assert_sample 14-cost-alert.json                 '^64k / 200k  W 88k · exp [0-9]{2}:[0-9]{2} · 94% hit  \$312 ⚠  high  \(c0sta1rm\)$'
 
 if [ "$show" -eq 1 ]; then exit 0; fi
+
+# Burn rate: a sample five minutes old at $60.00 and a render at $83.20 is
+# $23.20 over 300 s = 278 $/h, shown after the total. A newer sample ABOVE the
+# current total means /clear reset the cost: history is dropped, no rate.
+now=$(date +%s)
+printf '%s 6000\n' "$((now - 300))" >"$SL_STATE_DIR/c0stwarn.cost"
+run_sample "$samples/13-cost-warn.json"
+check "13 rate: 278/h over trailing window" ' \$83 · 278/h  high' "$last_row"
+check "13 rate: state keeps both samples"   '^[0-9]+ 6000$' "$(sed -n 1p "$SL_STATE_DIR/c0stwarn.cost")"
+check "13 rate: state appended this render" '^[0-9]+ 8320$' "$(sed -n 2p "$SL_STATE_DIR/c0stwarn.cost")"
+printf '%s 9000\n' "$((now - 120))" >"$SL_STATE_DIR/c0stwarn.cost"
+run_sample "$samples/13-cost-warn.json"
+check "13 reset: no rate after /clear"      ' \$83  high' "$last_row"
+check "13 reset: history dropped"           '^[0-9]+ 8320$' "$(cat "$SL_STATE_DIR/c0stwarn.cost")"
+# Threshold overrides: a $83 session is an alarm when the alert line is $80.
+SL_COST_ALERT=80 run_sample "$samples/13-cost-warn.json"
+check "13 override: SL_COST_ALERT=80 flags ⚠" ' \$83 ⚠  high' "$last_row"
 
 # Chunked catch-up: a 600-byte cap forces several renders, splits msg_A's
 # duplicate lines across chunks and steps over the 2 KB tool_result line. It

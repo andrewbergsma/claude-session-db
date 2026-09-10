@@ -12,13 +12,13 @@ Verified against **Claude Code v2.1.259** (2026-09).
 
 ```
 Opus 5  ~/GitHub/knowledge  ⎇ fix/foo ⧉ ±3 ↑1
-316k / 1000k  R 41.2M · W 352k · exp 08:02 · 91% hit 2 miss  high  (9c799c1b)
+316k / 1000k  R 41.2M · W 352k · exp 08:02 · 91% hit 2 miss  $83 · 42/h  high  (9c799c1b)
 ```
 
 - **Row 1** — model, cwd, and a compact git segment: branch, `⧉` linked-worktree
   marker, `±N` dirty count, `↑/↓` ahead/behind. Omitted outside a repo.
 - **Row 2** — context budget `in-window / window`, then the cache segment,
-  then effort or output style, then the session id.
+  then the cost flag, then effort or output style, then the session id.
 
 The budget is colored by **percentage of the actual window**, not by an
 absolute token count: green `<75%`, yellow `<90%`, red `≥90%`. (Before the
@@ -75,6 +75,34 @@ minute. A frozen `exp` time is your hard deadline before the prefix is evicted.
 When there is no context signal at all (no `context_window`, unparseable
 payload) the budget renders `—k / 200k` rather than a misleading `0k`.
 
+### Cost flag
+
+`$83 · 42/h` is the session's running spend and how fast it is growing right
+now, so a session that is getting out of hand is visible before it has. The
+total is `cost.total_cost_usd` — Claude Code's own tally at API list rates,
+main thread plus subagents, reset by `/clear` — and it is what this repo's
+`v_message_cost` reprices after the fact. Hidden while zero.
+
+| State | Rendered | Default threshold |
+|---|---|---|
+| normal | `$4.3` (dim; whole dollars from `$10`) | below `SL_COST_WARN` |
+| warn | `$83` (yellow) | `SL_COST_WARN=50` |
+| alert | `$312 ⚠` (red) | `SL_COST_ALERT=200` |
+| rate | `· 42/h` appended; yellow from `SL_RATE_WARN=30`, red from `SL_RATE_ALERT=60` | shown from `SL_RATE_SHOW=5` |
+
+The thresholds come from the archive over 28 days: sessions that end above
+$200 are two thirds of all spend, and they cross $50 at a median of 56 minutes,
+so `$50` is the early flag and `$200` the alarm. The segment takes the worse of
+the total's colour and the rate's.
+
+The rate is measured over a trailing `SL_RATE_WINDOW` (default 600 s), not
+over the session's life: wall-clock `$/h` is meaningless for sessions that
+span days. Each render appends `<epoch> <cents>` to
+`$SL_STATE_DIR/<session_id>.cost`, prunes samples outside the window, and
+divides the spend since the oldest survivor by its age. Nothing is quoted
+until there is a minute of history, and a sample above the current total
+means `/clear` happened, so the history is dropped.
+
 ## Input contract
 
 Claude Code pipes one JSON object to the command on stdin per refresh —
@@ -95,8 +123,10 @@ reads, and their absence rules:
 | `output_style.name` | |
 | `transcript_path` | Summed incrementally for `R`/`W` (see "How the totals are summed"); its tail is also the legacy budget fallback |
 | `prompt_cache.cache_write_tokens` | `W` fallback when there is no transcript |
+| `cost.total_cost_usd` | Session spend at API list rates, main thread + subagents; `null` on old payloads, resets on `/clear` (v2.1.211) |
 
-Fields the script deliberately does **not** use: `cost.*`, `rate_limits.*`
+Fields the script deliberately does **not** use: `cost.total_duration_ms` and
+siblings, `rate_limits.*`
 (incl. `spend_limit`, v2.1.251+), `exceeds_200k_tokens`, `pr.*`, `vim.*`,
 `worktree.*`, `workspace.repo.*`, `fast_mode`, `thinking.enabled`,
 `session_name`, `prompt_id`. Samples in `samples/` carry them so a future
@@ -142,7 +172,7 @@ the context/cache area render intermittently or wrongly.
 SL_SCRIPT=/other/statusline.sh ./test_statusline.sh --show   # compare versions
 ```
 
-`samples/` holds twelve payloads covering the shapes the contract allows:
+`samples/` holds fourteen payloads covering the shapes the contract allows:
 no `context_window`; first turn with `null`s; a normal 200k turn with a warm 5m
 cache; a 1M window with a warm 1h cache; a near-full 1M window; post-`/compact`
 (`current_usage` null, cache cold); `used_percentage` absent with
@@ -151,7 +181,9 @@ a legacy payload resolved from `samples/transcript-fixture.jsonl`; a full
 payload with `rate_limits.spend_limit`; a truncated, unparseable payload; and
 session totals summed from `samples/totals-fixture.jsonl` (duplicate
 content-block lines, a sidechain line, a malformed line, a 2 KB tool result,
-and a trailing line still being written).
+and a trailing line still being written); and two cost-flag payloads, one at
+the warn line and one past the alert line. The rate, the `/clear` reset and an
+`SL_COST_ALERT` override are replayed against seeded `.cost` state files.
 
 Assertions run against the last output row with ANSI stripped, because row 1
 carries live git state. Each sample also asserts exit 0, empty stderr, 1–2 rows,

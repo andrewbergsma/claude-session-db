@@ -91,6 +91,9 @@ def str(v): if (v | type) == "string" then v else null end;
   , (str(.effort.level) // "")
   , (str(.output_style.name) // "")
   , (str(.transcript_path) // "")
+  # Session cost in whole cents, so bash can do integer arithmetic on it.
+  , (if num(.cost.total_cost_usd) != null and .cost.total_cost_usd >= 0
+     then (.cost.total_cost_usd * 100 | floor | tostring) else "" end)
   ]
 # US (0x1f) as the field separator, not tab: tab is IFS whitespace, so bash
 # collapses runs of tabs and every empty field would shift the whole row.
@@ -103,12 +106,12 @@ row=$(printf '%s' "$input" | jq -r "$JQ_PROG" 2>/dev/null)
 model_id=""; model_name=""; session_id=""; current_dir=""
 ctx_size=200000; total_tokens=""; used_pct=""
 pc_present=0; pc_warm=0; pc_expires=""; pc_ttl=""; pc_hit=""; pc_misses=""
-pc_write=""; effort=""; style=""; transcript_path=""
+pc_write=""; effort=""; style=""; transcript_path=""; cost_usd=""
 
 if [ -n "$row" ]; then
   IFS=$'\037' read -r model_id model_name session_id current_dir ctx_size \
     total_tokens used_pct pc_present pc_warm pc_expires \
-    pc_ttl pc_hit pc_misses pc_write effort style transcript_path <<<"$row"
+    pc_ttl pc_hit pc_misses pc_write effort style transcript_path cost_usd <<<"$row"
 fi
 
 # Numeric hygiene: anything that must go into arithmetic gets a definite value.
@@ -118,6 +121,7 @@ case "$pc_warm"      in 1) ;; *) pc_warm=0 ;; esac
 case "$pc_expires"   in ''|*[!0-9]*) pc_expires="" ;; esac
 case "$pc_misses"    in ''|*[!0-9]*) pc_misses="" ;; esac
 case "$pc_write"     in ''|*[!0-9]*) pc_write="" ;; esac
+case "$cost_usd"     in ''|*[!0-9]*) cost_usd="" ;; esac   # cents
 
 # Drop the trailing "(... context)" suffix from the display name; the window
 # size is already shown on row 2 via the "/<size>k" context budget.
@@ -367,6 +371,92 @@ if [ "${#cache_bits[@]}" -gt 0 ]; then
   done
 fi
 
+# ---------------------------------------------------------------------------
+# Cost segment: session spend + trailing burn rate, to flag a runaway session
+# early. `cost.total_cost_usd` is Claude Code's own running total at API list
+# rates (main thread + subagents; resets on /clear). Thresholds come from the
+# archive: sessions that end above $200 are two thirds of all spend, and they
+# cross $50 at a median of 56 minutes — so $50 is the early flag, $200 the
+# alarm. Wall-clock $/h is useless (these sessions span days), so the rate is
+# measured over a trailing window from per-session samples in $STATE_DIR.
+#
+#   $4.3            dim     below SL_COST_WARN
+#   $83             yellow  >= SL_COST_WARN   (default 50)
+#   $312 ⚠          red     >= SL_COST_ALERT  (default 200)
+#   … · 42/h        rate over the last SL_RATE_WINDOW s (default 600), shown
+#                   once >= SL_RATE_SHOW $/h (default 5); yellow >= SL_RATE_WARN
+#                   (30), red >= SL_RATE_ALERT (60). The segment takes the worse
+#                   of the two colours.
+# ---------------------------------------------------------------------------
+COST_WARN=${SL_COST_WARN:-50}; COST_ALERT=${SL_COST_ALERT:-200}
+RATE_SHOW=${SL_RATE_SHOW:-5}; RATE_WARN=${SL_RATE_WARN:-30}; RATE_ALERT=${SL_RATE_ALERT:-60}
+RATE_WINDOW=${SL_RATE_WINDOW:-600}
+for v in COST_WARN COST_ALERT RATE_SHOW RATE_WARN RATE_ALERT RATE_WINDOW; do
+  case "${!v}" in ''|*[!0-9]*) printf -v "$v" 0 ;; esac
+done
+
+cost_display=""
+# A zero total (first turn, right after /clear) is not worth a segment.
+if [ -n "$cost_usd" ] && [ "$cost_usd" -gt 0 ]; then
+  now=$(date +%s)
+  rate_h=""   # whole $/h over the trailing window, "" when not yet measurable
+
+  if [ -n "$session_id" ]; then
+    cost_file="$STATE_DIR/${session_id//\//_}.cost"
+    # One "<epoch> <cents>" sample per line. Keep only samples inside the
+    # window (plus this one); the oldest surviving sample anchors the rate.
+    # A cost that went DOWN means /clear reset it: drop the history.
+    samples=""
+    [ -f "$cost_file" ] && samples=$(cat "$cost_file" 2>/dev/null)
+    kept=$(printf '%s\n' "$samples" | awk -v now="$now" -v win="$RATE_WINDOW" -v cur="$cost_usd" '
+      NF == 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && now - $1 <= win {
+        if ($2 > cur) { out = ""; next }   # reset: history predates a /clear
+        out = out $0 "\n"
+      }
+      END { printf "%s", out }')
+    oldest=$(printf '%s' "$kept" | head -n 1)
+    if [ -n "$oldest" ]; then
+      o_ts=${oldest%% *}; o_c=${oldest##* }
+      span=$(( now - o_ts ))
+      # Need a minute of history before quoting a rate; it is too noisy sooner.
+      if [ "$span" -ge 60 ]; then
+        rate_h=$(( (cost_usd - o_c) * 36 / span ))   # cents/s -> $/h
+        [ "$rate_h" -lt 0 ] && rate_h=0
+      fi
+    fi
+    # $(...) stripped kept's trailing newline; put it back before appending.
+    [ -n "$kept" ] && kept="${kept}"$'\n'
+    mkdir -p "$STATE_DIR" 2>/dev/null \
+      && printf '%s%s %s\n' "$kept" "$now" "$cost_usd" >"$cost_file.$$" 2>/dev/null \
+      && mv -f "$cost_file.$$" "$cost_file" 2>/dev/null
+    rm -f "$cost_file.$$" 2>/dev/null
+  fi
+
+  # $4.3 under ten dollars, whole dollars from there.
+  if [ "$cost_usd" -lt 1000 ]; then
+    cost_text=$(awk -v c="$cost_usd" 'BEGIN{printf "$%.1f", c/100}')
+  else
+    cost_text="\$$(( (cost_usd + 50) / 100 ))"
+  fi
+
+  level=0   # 0 dim, 1 warn, 2 alert
+  [ "$COST_WARN"  -gt 0 ] && [ "$cost_usd" -ge $(( COST_WARN  * 100 )) ] && level=1
+  [ "$COST_ALERT" -gt 0 ] && [ "$cost_usd" -ge $(( COST_ALERT * 100 )) ] && level=2
+  [ "$level" -eq 2 ] && cost_text="${cost_text} ⚠"
+
+  if [ -n "$rate_h" ] && [ "$rate_h" -ge "$RATE_SHOW" ]; then
+    cost_text="${cost_text} · ${rate_h}/h"
+    [ "$RATE_WARN"  -gt 0 ] && [ "$rate_h" -ge "$RATE_WARN"  ] && [ "$level" -lt 1 ] && level=1
+    [ "$RATE_ALERT" -gt 0 ] && [ "$rate_h" -ge "$RATE_ALERT" ] && level=2
+  fi
+
+  case "$level" in
+    2) cost_display="  ${RED}${cost_text}${RESET}" ;;
+    1) cost_display="  ${YELLOW}${cost_text}${RESET}" ;;
+    *) cost_display="  ${DIM}${cost_text}${RESET}" ;;
+  esac
+fi
+
 # --- Effort / output style label ---
 if [ -n "$effort" ]; then
   extra="  ${effort}"
@@ -398,7 +488,7 @@ if [ -n "$git_segment" ]; then
 fi
 
 # Row 2 — session state: context budget + cache totals/state + effort/style + session id.
-line2="${token_color}${token_display}${RESET}${cache_display}${DIM}${extra}${session_segment}${RESET}"
+line2="${token_color}${token_display}${RESET}${cache_display}${cost_display}${DIM}${extra}${session_segment}${RESET}"
 
 # A payload we could not parse at all still renders row 2 rather than a blank row.
 if [ -n "$line1" ]; then

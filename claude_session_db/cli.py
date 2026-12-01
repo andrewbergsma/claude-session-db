@@ -1000,7 +1000,10 @@ def _digest_cr(ctx: click.Context, session_ref: str, *, since: str | None,
     text, stats = digest_cr.render_cr(path, session_id=sid, since=since_dt)
     if out_path:
         dest = Path(out_path).expanduser()
-        dest.write_text(text, encoding="utf-8")
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:  # digests hold verbatim prompts: owner-only
+            fh.write(text)
+        os.chmod(dest, 0o600)  # also tighten a pre-existing file
         click.echo(str(dest))
     else:
         click.echo(text, nl=False)

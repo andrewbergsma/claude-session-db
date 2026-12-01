@@ -19,6 +19,11 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.33.2] - 2026-12-01
+
+### Fixed
+- autosummary wrapper sets `umask 077`: the ledger, digests (verbatim prompts), run output and log were created 0644 (hook-safety HS-SECRET-LOG).
+
 ## [3.33.1] - 2026-11-26
 
 ### Fixed

@@ -19,6 +19,11 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.33.3] - 2026-12-01
+
+### Fixed
+- autosummary fails closed on file modes: `main()` sets `umask 077` and chmods its state dirs to 0700 on every start, so the private modes no longer depend on the wrapper; the launchd plist sets `Umask 63`; `csd digest --cr --out` writes 0600. Mode test runs `main()` under umask 022.
+
 ## [3.33.2] - 2026-12-01
 
 ### Fixed

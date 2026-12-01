@@ -18,6 +18,8 @@ Semantics under test:
 Run:  pytest tests/test_digest_cr.py -q
 """
 import json
+import os
+import stat
 
 import pytest
 from click.testing import CliRunner
@@ -315,6 +317,20 @@ def test_cli_cr_out_prints_only_the_path(transcript, no_db, tmp_path):
     assert res.exit_code == 0, res.output
     assert res.stdout == f"{dest}\n"
     assert dest.read_text().startswith(f"SESSION DIGEST  ·  {SID}   [cr]\n")
+
+
+def test_cli_cr_out_is_0600_under_umask_022(transcript, no_db, tmp_path):
+    dest = tmp_path / "d.txt"
+    old = os.umask(0o022)
+    try:
+        res = CliRunner().invoke(cli.main, ["digest", SID, "--cr", "--out", str(dest)])
+        assert res.exit_code == 0, res.output
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+        os.chmod(dest, 0o644)  # a pre-existing loose file is tightened too
+        CliRunner().invoke(cli.main, ["digest", SID, "--cr", "--out", str(dest)])
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+    finally:
+        os.umask(old)
 
 
 def test_cli_row_round_trip(transcript, no_db):

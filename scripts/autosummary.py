@@ -479,8 +479,10 @@ def main() -> int:
                          "pass 1 or its next continuation pass if one is due")
     cfg = ap.parse_args()
 
+    os.umask(0o077)  # ledger, digests (verbatim prompts), runs and log stay owner-only however we are invoked
     for d in (STATE, WORK, DIGESTS, RUNS):
         d.mkdir(parents=True, exist_ok=True)
+        d.chmod(0o700)  # tighten dirs created earlier under a looser umask
     if cfg.on_close:
         return on_close(cfg, cfg.on_close)
     lock = LOCK.open("w")

@@ -163,3 +163,30 @@ def test_event_dedupe_list_entries_has_no_trailing_slash(auto):
         assert 'path_prefix="event/<date>")' in prompt_text
         assert 'entity_type="event"' in prompt_text
         assert 'path_prefix="event/<date>/"' not in prompt_text
+
+
+def test_main_private_modes_under_umask_022(auto, tmp_path, monkeypatch):
+    """main() makes dirs 0700 and new files 0600 even when the caller's umask is 022."""
+    import stat
+    state = tmp_path / "state"
+    state.mkdir(mode=0o755)  # pre-existing loose dir must be tightened
+    os.chmod(state, 0o755)
+    for name in ("STATE", "WORK", "DIGESTS", "RUNS"):
+        monkeypatch.setattr(auto, name, state if name == "STATE" else state / name.lower())
+    monkeypatch.setattr(auto, "LEDGER", state / "ledger.jsonl")
+    monkeypatch.setattr(auto, "LOCK", state / "run.lock")
+    monkeypatch.setattr(auto, "PROJECTS", tmp_path / "projects")
+    monkeypatch.setattr(auto, "LIVE_DIR", tmp_path / "live")
+    monkeypatch.setattr("sys.argv", ["autosummary", "--dry-run"])
+    old = os.umask(0o022)
+    try:
+        auto.main()
+        for rel in ("ledger.jsonl", "digests/d.txt", "runs/r.out"):  # files made post-main()
+            f = state / rel
+            f.write_text("x")
+            assert stat.S_IMODE(f.stat().st_mode) == 0o600, rel
+    finally:
+        os.umask(old)
+    for d in (state, state / "work", state / "digests", state / "runs"):
+        assert stat.S_IMODE(d.stat().st_mode) == 0o700, d
+    assert stat.S_IMODE((state / "run.lock").stat().st_mode) == 0o600

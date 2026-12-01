@@ -19,6 +19,17 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.33.4] - 2026-12-01
+
+### Fixed
+
+- autosummary: worker prompts named `mcp__claude_ai_kmcp__*` but the connector
+  registers as `mcp__claude_ai_kmcp-personal__*`, so some headless `claude -p`
+  workers gave up with `RESULT: no-kmcp` (log: "kmcp tools unavailable to
+  claude -p", 03:44Z, 04:43Z, 05:41Z). Every ToolSearch select list now names
+  both prefixes plus a `kmcp` keyword retry; a no-kmcp run now exits 3 instead
+  of 0.
+
 ## [3.33.3] - 2026-12-01
 
 ### Fixed

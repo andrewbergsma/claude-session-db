@@ -110,6 +110,26 @@ Reply with at most 5 lines, the last exactly: RESULT: <app:session path | duplic
 """
 
 
+# The claude.ai connector registers as mcp__claude_ai_kmcp-personal__* here, not
+# mcp__claude_ai_kmcp__*; a worker told the wrong prefix sometimes gives up (RESULT: no-kmcp).
+# Every prompt's ToolSearch select list is expanded to both prefixes plus a keyword fallback.
+KMCP_PREFIXES = ("mcp__claude_ai_kmcp-personal__", "mcp__claude_ai_kmcp__")
+_SELECT_RE = re.compile(r'ToolSearch \(query "select:((?:mcp__claude_ai_kmcp__\w+,?)+)"\)')
+STATE_FLAGS = {"no_kmcp": False}  # set when a worker reports no-kmcp; main/on_close then exit nonzero
+NO_KMCP_EXIT = 3
+
+
+def _expand_select(m: "re.Match") -> str:
+    names = [n.removeprefix("mcp__claude_ai_kmcp__") for n in m.group(1).split(",") if n]
+    sel = ",".join(pfx + n for pfx in KMCP_PREFIXES for n in names)
+    return (f'ToolSearch (query "select:{sel}"; the connector may be named kmcp-personal or kmcp, '
+            f'and a name that does not exist is ignored; if none load, retry once with query "kmcp")')
+
+
+def kmcp_prompt(text: str) -> str:
+    return _SELECT_RE.sub(_expand_select, text)
+
+
 def now_utc() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
@@ -370,10 +390,10 @@ def summarize(cfg, job: Job) -> tuple[bool, bool]:
     fmt = dict(sid=sid, digest=digest, csd=CSD, project_path=cwd or "unknown", n=n,
                since=job.since, prior=job.prior or "unknown")
     if cfg.mode == "capture":
-        prompt = (CAPTURE_PROMPT if n == 1 else DELTA_PROMPT).format(**fmt)
+        prompt = kmcp_prompt(CAPTURE_PROMPT if n == 1 else DELTA_PROMPT).format(**fmt)
     else:
         pass_line = "Pass 1: full" if n == 1 else f"Pass {n}: delta since {job.since}, prior {job.prior or 'unknown'}"
-        prompt = FULL_PROMPT.format(pass_line=pass_line, **fmt)
+        prompt = kmcp_prompt(FULL_PROMPT).format(pass_line=pass_line, **fmt)
     (RUNS / f"{sid}-p{n}.prompt").write_text(prompt)
     log(f"start {sid} pass {n} ({path.parent.name}) {accounting}")
     append_ledger({"session_id": sid, "status": "started", "mtime": path.stat().st_mtime,
@@ -420,6 +440,7 @@ def summarize(cfg, job: Job) -> tuple[bool, bool]:
     log(f"done  {sid} pass {n} {rec['status']} {rec.get('result')} stamp={rec.get('stamp')} {secs}s cost={rec['cost_usd']}")
     if m and m.group(1) == "no-kmcp":
         log("kmcp tools unavailable to claude -p; stopping run")
+        STATE_FLAGS["no_kmcp"] = True
         return False, True
     return (not limit_hit), True
 
@@ -464,7 +485,7 @@ def on_close(cfg, sid: str) -> int:
         log(f"on-close {sid}: dry run, would summarize pass {job.n}")
         return 0
     summarize(cfg, job)
-    return 0
+    return NO_KMCP_EXIT if STATE_FLAGS["no_kmcp"] else 0
 
 
 def main() -> int:
@@ -519,7 +540,7 @@ def main() -> int:
         ran += ran_worker
         if not keep_going:
             break
-    return 0
+    return NO_KMCP_EXIT if STATE_FLAGS["no_kmcp"] else 0
 
 
 if __name__ == "__main__":

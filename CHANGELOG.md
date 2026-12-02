@@ -19,6 +19,15 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.36.2] - 2026-12-01
+
+### Fixed
+
+- autosummary: knowledge-cli calls are serialized in-process and retried (3 attempts).
+  Concurrent knowledge-cli starts race on their startup DDL (UniqueViolation on
+  `pg_type`), which made the `--drain --jobs 8` canary skip 2 of 10 sessions as
+  "kmcp precheck unavailable".
+
 ## [3.36.1] - 2026-12-01
 
 ### Fixed

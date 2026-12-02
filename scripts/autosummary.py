@@ -239,6 +239,24 @@ def parse_ts(s) -> dt.datetime | None:
     return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
 
 
+# Bumped when the real-prompt rule changes: a "prompts=N" skip written under an older
+# rule is re-evaluated once instead of being trusted (rule 2: list-content prompts,
+# e.g. text + a pasted image, count; "[Request interrupted" markers do not).
+PROMPT_RULE = 2
+
+
+def is_real_prompt_text(c) -> bool:
+    """A user record's content is a real prompt: string, or a list with text blocks
+    (a prompt with an image is a list), not an injected <...> wrapper, not an interrupt."""
+    if isinstance(c, list):
+        c = "\n".join(b.get("text") or "" for b in c
+                      if isinstance(b, dict) and b.get("type") == "text")
+    if not isinstance(c, str):
+        return False
+    t = c.strip()
+    return bool(t) and not t.startswith("<") and not t.startswith("[Request interrupted")
+
+
 class Info(NamedTuple):
     interactive: bool
     prompts: int       # real user prompts in the whole transcript
@@ -277,8 +295,7 @@ def inspect_transcript(path: Path, since: dt.datetime | None = None,
                     and not rec.get("isCompactSummary") and not rec.get("isVisibleInTranscriptOnly"):
                 # a compaction's summary record is not a prompt: counting it would make
                 # every compact look like new work and re-trigger the checkpoint
-                c = (rec.get("message") or {}).get("content")
-                if isinstance(c, str) and c.strip() and not c.lstrip().startswith("<"):
+                if is_real_prompt_text((rec.get("message") or {}).get("content")):
                     prompts += 1
                     ts = parse_ts(rec.get("timestamp"))
                     if cutoff is None or (ts is not None and ts > cutoff):
@@ -323,7 +340,8 @@ def plan(cfg, sid: str, path: Path, recs: list[dict], via: str = "hourly") -> Jo
             if not anyep:
                 return None
             skips = [r for r in skips if r.get("reason") != "not-interactive"]
-        if skips and mtime <= (skips[-1].get("mtime") or 0) + 1:
+        if skips and mtime <= (skips[-1].get("mtime") or 0) + 1 \
+                and (skips[-1].get("rule") or 1) >= PROMPT_RULE:
             return None  # too few prompts last time and nothing new since
         if sum(1 for r in recs if r.get("status") == "failed" and _pass(r) == 1) >= cfg.max_attempts:
             return None
@@ -331,7 +349,7 @@ def plan(cfg, sid: str, path: Path, recs: list[dict], via: str = "hourly") -> Jo
         if not info.interactive or info.prompts < cfg.min_prompts:
             append_ledger({"session_id": sid, "status": "skip",
                            "reason": "not-interactive" if not info.interactive else f"prompts={info.prompts}",
-                           "mtime": mtime, "via": via})
+                           "mtime": mtime, "via": via, "rule": PROMPT_RULE})
             return None
         return Job(sid, path, info.cwd, mtime, 1, None, None, info.last_ts)
     # Already summarized: a continuation is due only if the session was resumed and

@@ -19,6 +19,23 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.36.6] - 2026-12-01
+
+### Fixed
+
+- autosummary counted only string-content prompts as real: a prompt with a pasted
+  image (list content) was missed, so 30 backlog sessions were skipped as
+  `prompts=0/1`. List content with text blocks now counts; `[Request interrupted`
+  markers never do. Skip records carry `rule: 2`; older `prompts=N` skips are
+  re-evaluated once.
+- reconcile: `few_prompts` uses a real-prompt recount (messages.prompt_text, same
+  rule) for the would-be-pending residue, not `user_prompt_count`, which also counts
+  interrupt markers. 137 sessions the summarizer skips no longer sit in `pending`.
+- reconcile: a session whose id is claimed by several kmcp entries in different apps
+  or project paths (continuation passes) was dropped from the id map and flipped back
+  to `pending` after every stamp. Its newest written `summary_passes` entry now
+  settles it when that entry itself carries the exact session_id.
+
 ## [3.36.5] - 2026-12-01
 
 ### Fixed

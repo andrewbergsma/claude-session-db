@@ -166,6 +166,8 @@ def _archive_row(**kw):
 def _reconcile_upserts(monkeypatch, rows):
     monkeypatch.setattr(reconcile, "fetch_kmcp_session_map",
                         lambda dsn: ({}, [], {}))
+    monkeypatch.setattr(reconcile, "real_prompt_counts",
+                        lambda conn, sids: {s: 9 for s in sids})
     conn = FakeConn(rows)
     reconcile.reconcile(conn, "kmcp-dsn")
     return {u["session_id"]: u for u in conn.upserts}

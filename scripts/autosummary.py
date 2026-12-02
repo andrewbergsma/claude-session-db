@@ -604,6 +604,24 @@ def transcript_for(sid: str) -> tuple[Path | None, bool]:
     return (cached if cached.exists() else None), True
 
 
+def covered_by(cfg, path: Path, recs: list[dict]) -> tuple[int, str] | None:
+    """(pass, app:path) of the latest ok pass when it covers the transcript to its end
+    (no real prompts after its watermark); None when anything is still due or the
+    latest ok pass names no entry."""
+    oks = [r for r in recs if r.get("status") == "ok"]
+    if not oks:
+        return None
+    latest = max(oks, key=lambda r: (parse_ts(r.get("watermark") or r.get("ts")) or
+                                     dt.datetime.min.replace(tzinfo=dt.timezone.utc)))
+    ref = next((_ref(r) for r in sorted(oks, key=_pass, reverse=True) if _ref(r)), None)
+    wm = parse_ts(latest.get("watermark") or latest.get("ts"))
+    if ref is None or wm is None:
+        return None
+    if inspect_transcript(path, wm).new_prompts >= cfg.min_delta_prompts:
+        return None
+    return max(_pass(r) for r in oks), ref
+
+
 class Drain:
     """Run a list of sessions through capture mode, N workers at a time.
 
@@ -642,9 +660,18 @@ class Drain:
         if not rehydrated and path.stat().st_mtime > time.time() - self.cfg.min_idle_min * 60:
             self.bump("not-idle")
             return
-        job = plan(self.cfg, sid, path, read_ledger().get(sid, []), via="drain")
+        recs = read_ledger().get(sid, [])
+        job = plan(self.cfg, sid, path, recs, via="drain")
         if job is None:
-            self.bump("not-due")  # ledger skip/ok/capped, or below the prompt floor
+            cov = covered_by(self.cfg, path, recs)
+            if cov is None:
+                self.bump("not-due")  # ledger skip/capped, or below the prompt floor
+                return
+            # Captured to its end in kmcp already (a later pass the archive never
+            # stamped, so reconcile says grown): stamp it from that pass.
+            n, ref = cov
+            self.bump("skipped-duplicate")
+            self.bump("stamp-ok" if self.cp.ensure_stamp(sid, n, ref) else "stamp-failed")
             return
         try:
             before = {ref for ref, _ in existing_summaries(sid)}

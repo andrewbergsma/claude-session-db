@@ -19,6 +19,15 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.36.3] - 2026-12-01
+
+### Fixed
+
+- `--drain`: a session whose latest ledger pass already covers its transcript (no
+  real prompts after the watermark) but which the archive still calls `grown` (a later
+  pass was never stamped) is now stamped from that pass instead of left pending. The
+  canary left all 4 grown sessions pending as not-due.
+
 ## [3.36.2] - 2026-12-01
 
 ### Fixed

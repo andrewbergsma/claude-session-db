@@ -134,3 +134,27 @@ def test_kcli_gives_up_after_its_attempts(auto, monkeypatch):
     monkeypatch.setattr(auto.time, "sleep", lambda s: None)
     with pytest.raises(RuntimeError):
         auto._kcli("search", {})
+
+
+def _transcript(tmp_path, prompts_ts):
+    recs = []
+    for ts in prompts_ts:
+        recs.append({"type": "user", "entrypoint": "cli", "cwd": "/r", "timestamp": ts,
+                     "message": {"role": "user", "content": "do it"}})
+    p = tmp_path / f"{SID}.jsonl"
+    p.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    return p
+
+
+def test_covered_by_latest_pass(auto, tmp_path):
+    path = _transcript(tmp_path, ["2026-11-26T10:00:00Z", "2026-11-26T11:00:00Z"])
+    recs = [{"status": "ok", "pass": 1, "result": "a:session/x/one", "watermark": "2026-11-26T10:30:00Z"},
+            {"status": "ok", "pass": 2, "result": "duplicate a:session/x/two", "watermark": "2026-11-26T12:00:00Z"}]
+    assert auto.covered_by(SimpleNamespace(min_delta_prompts=1), path, recs) == (2, "a:session/x/two")
+
+
+def test_not_covered_when_prompts_follow_the_watermark(auto, tmp_path):
+    path = _transcript(tmp_path, ["2026-11-26T10:00:00Z", "2026-11-26T13:00:00Z"])
+    recs = [{"status": "ok", "pass": 1, "result": "a:session/x/one", "watermark": "2026-11-26T12:00:00Z"}]
+    assert auto.covered_by(SimpleNamespace(min_delta_prompts=1), path, recs) is None
+    assert auto.covered_by(SimpleNamespace(min_delta_prompts=1), path, []) is None

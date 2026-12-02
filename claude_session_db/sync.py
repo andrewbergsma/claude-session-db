@@ -429,6 +429,43 @@ class SessionSync:
                 self.log("No session changed; aggregates untouched.")
         return stats
 
+    def sync_session(self, session_id: str) -> SyncStats:
+        """Sync ONE session's transcripts (main file + sidechains) past the
+        cold gate, incrementally (unchanged files are skipped by mtime).
+
+        For the live checkpoint and the autosummary worker: mark-summarized
+        needs the session row, and the sweep never takes a live or warm file.
+        Never forces, never rebuilds, never runs the forced schema DDL.
+        """
+        stats = SyncStats()
+        with self.archive:
+            self.archive.initialize(backfill_log=self.log, force_ddl=False)
+            files = [(p, sub) for p, sub in self.enumerate_files()
+                     if (p.stem == session_id and not sub)
+                     or (sub and session_id in p.parts
+                         and p.parts[p.parts.index("subagents") - 1] == session_id)]
+            stats.files_found = len(files)
+            for path, is_sub in files:
+                try:
+                    if self._sync_file(path, is_sub, stats, False) is True:
+                        stats.files_synced += 1
+                    else:
+                        stats.files_skipped += 1
+                except Exception as e:  # noqa: BLE001 — same isolation as sync_all
+                    try:
+                        if self.archive.conn is not None:
+                            self.archive.conn.rollback()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.log(f"  ERROR syncing {path}: {type(e).__name__}: {e}")
+                    stats.errors += 1
+            mains = [p for p, sub in files if not sub]
+            if mains:
+                self._sweep_task_outputs(session_id, mains[0].parent.name, stats)
+            if stats.changed_sessions:
+                self.archive.recompute_session_aggregates(stats.changed_sessions)
+        return stats
+
     # -- per-file -----------------------------------------------------------
 
     def _project_id_for(self, project_encoded: str, stats: Optional[SyncStats] = None,

@@ -19,6 +19,38 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.34.0] - 2026-12-01
+
+### Added
+
+- Live checkpoint (`scripts/autosummary.py --checkpoint`, scripts/checkpoint.py): every
+  2 h (`--checkpoint-interval-min`, run by the hourly autosummary launchd job after its
+  own work, under its lock) LIVE sessions with new prompts since their last pass are
+  summarized out of band on Opus (`--checkpoint-model`), the pass is confirmed
+  `written` in `summary_passes` (one ingest + mark-summarized retry), and a rehydration
+  bundle is built: the session's kmcp passes, then open tasks, lessons and the rest
+  from edges / resume_context / linked_entries, loaded up to `--checkpoint-budget-tokens`
+  (80k, chars/4), the remainder path-only. Never the session running the job; Remote
+  Control / Desktop (non-tmux) sessions are summarized only. `--dry-run` prints
+  candidates, bundles and what would be typed. Step 4 (tmux `/compact` then `/know`,
+  only when the registry says idle and the pane's prompt box is empty, never after an
+  unconfirmed stamp) is built but OPT-IN (`checkpoint/inject.enabled`, or
+  `CSD_CHECKPOINT_INJECT=1`) and off as shipped. Switches: `checkpoint/disabled`,
+  `off/<sid>`, `noinject/<sid>` via `--checkpoint-switch`. `--checkpoint-hook SID`
+  prints the bundle as SessionStart(compact) hook text, capped at 9K chars.
+- `csd ingest --session SID`: ingest one session (main + sidechains) past the cold
+  gate, incrementally; refuses `--force`/`--rebuild`.
+
+### Fixed
+
+- autosummary stamps: 28 of 129 worker passes logged `stamp=failed`, mostly
+  "not found in archive - ingest first" (the sweep only ingests after 6 h idle, the
+  hourly run summarizes after 2 h) and a few connection refusals. Every worker now
+  ingests its target first.
+- autosummary: one `RESULT: no-kmcp` no longer stops the run. The session is retried
+  next run (ledger status `no-kmcp`, not counted against `--max-attempts`); two in a
+  row stop the run and exit 3 as before.
+
 ## [3.33.4] - 2026-12-01
 
 ### Fixed

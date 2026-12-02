@@ -115,8 +115,15 @@ Reply with at most 5 lines, the last exactly: RESULT: <app:session path | duplic
 # Every prompt's ToolSearch select list is expanded to both prefixes plus a keyword fallback.
 KMCP_PREFIXES = ("mcp__claude_ai_kmcp-personal__", "mcp__claude_ai_kmcp__")
 _SELECT_RE = re.compile(r'ToolSearch \(query "select:((?:mcp__claude_ai_kmcp__\w+,?)+)"\)')
-STATE_FLAGS = {"no_kmcp": False}  # set when a worker reports no-kmcp; main/on_close then exit nonzero
+# no_kmcp: set when a run stopped on repeated no-kmcp; main/on_close then exit nonzero.
+# no_kmcp_streak: consecutive no-kmcp replies this run. One is retried per session (the
+# next session runs; the ledger row is status "no-kmcp", which does not count against
+# --max-attempts); NO_KMCP_STOP_AFTER in a row stops the run (the connector is down).
+# dry: a dry run writes nothing, the ledger included.
+STATE_FLAGS = {"no_kmcp": False, "no_kmcp_streak": 0, "dry": False}
 NO_KMCP_EXIT = 3
+NO_KMCP_STOP_AFTER = 2
+ENV_FILE = HOME / ".config" / "claude-session-db" / "env"
 
 
 def _expand_select(m: "re.Match") -> str:
@@ -151,6 +158,8 @@ def read_ledger() -> dict[str, list[dict]]:
 
 
 def append_ledger(rec: dict) -> None:
+    if STATE_FLAGS.get("dry"):
+        return
     rec = {"ts": now_utc().isoformat(), **rec}
     with LEDGER.open("a") as fh:
         fh.write(json.dumps(rec) + "\n")
@@ -191,8 +200,12 @@ class Info(NamedTuple):
     last_ts: str       # timestamp of the last record (the watermark a pass covers)
 
 
-def inspect_transcript(path: Path, since: dt.datetime | None = None) -> Info:
-    """One pass over the JSONL: interactivity, real prompt counts, cwd, last timestamp."""
+def inspect_transcript(path: Path, since: dt.datetime | None = None,
+                       any_entrypoint: bool = False) -> Info:
+    """One pass over the JSONL: interactivity, real prompt counts, cwd, last timestamp.
+
+    any_entrypoint: count a non-cli session (Remote Control / Desktop, entrypoint
+    sdk-cli) as interactive; the live checkpoint summarizes those too."""
     cutoff = since + dt.timedelta(seconds=WATERMARK_SLACK_S) if since else None
     interactive = False
     prompts = new_prompts = 0
@@ -204,9 +217,9 @@ def inspect_transcript(path: Path, since: dt.datetime | None = None) -> Info:
             except ValueError:
                 continue
             ep = rec.get("entrypoint")
-            if ep == "cli":
+            if ep == "cli" or (ep and any_entrypoint):
                 interactive = True
-            elif ep and ep != "cli" and not interactive:
+            elif ep and ep != "cli" and not interactive and not any_entrypoint:
                 # first entrypoint seen is not interactive (sdk-cli etc.)
                 return Info(False, 0, 0, "", "")
             if not cwd and rec.get("cwd"):
@@ -252,16 +265,19 @@ def plan(cfg, sid: str, path: Path, recs: list[dict], via: str = "hourly") -> Jo
         mtime = path.stat().st_mtime
     except OSError:
         return None
+    anyep = bool(getattr(cfg, "any_entrypoint", False))
     oks = [r for r in recs if r.get("status") == "ok"]
     if not oks:
         skips = [r for r in recs if r.get("status") == "skip"]
         if any(r.get("reason") == "not-interactive" for r in skips):
-            return None
+            if not anyep:
+                return None
+            skips = [r for r in skips if r.get("reason") != "not-interactive"]
         if skips and mtime <= (skips[-1].get("mtime") or 0) + 1:
             return None  # too few prompts last time and nothing new since
         if sum(1 for r in recs if r.get("status") == "failed" and _pass(r) == 1) >= cfg.max_attempts:
             return None
-        info = inspect_transcript(path)
+        info = inspect_transcript(path, any_entrypoint=anyep)
         if not info.interactive or info.prompts < cfg.min_prompts:
             append_ledger({"session_id": sid, "status": "skip",
                            "reason": "not-interactive" if not info.interactive else f"prompts={info.prompts}",
@@ -279,7 +295,7 @@ def plan(cfg, sid: str, path: Path, recs: list[dict], via: str = "hourly") -> Jo
     n = max(_pass(r) for r in oks) + 1
     if sum(1 for r in recs if r.get("status") == "failed" and _pass(r) == n) >= cfg.max_attempts:
         return None
-    info = inspect_transcript(path, since_dt)
+    info = inspect_transcript(path, since_dt, any_entrypoint=anyep)
     if not info.interactive or info.new_prompts < cfg.min_delta_prompts:
         return None
     prior = next((_ref(r) for r in reversed(oks) if _ref(r)), None)
@@ -371,12 +387,39 @@ def reconcile_with_kmcp(cfg, job: Job) -> Job | None:
     return job._replace(n=n_done + 1, since=wm, prior=ref, last_ts=info.last_ts, cwd=info.cwd or job.cwd)
 
 
+def csd_db(args: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
+    """Run a csd DB subcommand with the archive env sourced in a child shell, so the
+    DSN never passes through this process's output (the launchd env is bare)."""
+    return subprocess.run(
+        ["/bin/bash", "-c", 'set -a; . "$1"; set +a; unset DATABASE_URL; shift; exec "$@"',
+         "csd-db", str(ENV_FILE), CSD, *args],
+        capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+
+
+def ingest_session(sid: str) -> bool:
+    """Ingest the target before its worker runs: mark-summarized needs the session
+    row, and the sweep's cold gate (6 h, never live) left most autosummary stamps
+    failing with "not found in archive - ingest first" (28 of 129, 2026-12-01).
+    Incremental `csd ingest --session`, never --force/--rebuild. Best effort."""
+    try:
+        r = csd_db(["ingest", "--session", sid, "-q"])
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"ingest {sid}: {type(exc).__name__}")
+        return False
+    if r.returncode != 0:
+        log(f"ingest {sid}: exit {r.returncode}: {(r.stderr or r.stdout).strip()[-200:]}")
+        return False
+    return True
+
+
 def summarize(cfg, job: Job) -> tuple[bool, bool]:
-    """Run one worker. Returns (keep_going, ran_worker); keep_going False on a usage limit."""
+    """Run one worker. Returns (keep_going, ran_worker); keep_going False on a usage limit
+    or on NO_KMCP_STOP_AFTER consecutive no-kmcp replies."""
     job = reconcile_with_kmcp(cfg, job)
     if job is None:
         return True, False
     sid, path, cwd, n = job.sid, job.path, job.cwd, job.n
+    ingest_session(sid)
     digest = DIGESTS / f"{sid}-p{n}.txt"
     cmd = [CSD, "digest", sid, "--cr", "--out", str(digest)]
     if n > 1:
@@ -429,19 +472,28 @@ def summarize(cfg, job: Job) -> tuple[bool, bool]:
            "cost_usd": out.get("total_cost_usd"), "turns": out.get("num_turns"),
            "worker_session": out.get("session_id")}
     limit_hit = bool(re.search(r"usage limit|rate limit|spend limit|429", text + r.stderr, re.I))
-    if r.returncode == 0 and not out.get("is_error") and m and m.group(1) != "no-kmcp":
+    no_kmcp = bool(m and m.group(1) == "no-kmcp")
+    if r.returncode == 0 and not out.get("is_error") and m and not no_kmcp:
         # "none" (nothing substantive in the window) is ok too: the watermark still advances.
         rec.update(status="ok", result=m.group(1), stamp=m.group(2), watermark=job.last_ts)
+    elif no_kmcp:
+        # The connector, not the session: retried next run, never counted against attempts.
+        rec.update(status="no-kmcp", stage="claude", result="no-kmcp")
     else:
         rec.update(status="failed", stage="claude",
                    result=m.group(1) if m else None,
                    error=(text or r.stderr)[-400:])
     append_ledger(rec)
     log(f"done  {sid} pass {n} {rec['status']} {rec.get('result')} stamp={rec.get('stamp')} {secs}s cost={rec['cost_usd']}")
-    if m and m.group(1) == "no-kmcp":
-        log("kmcp tools unavailable to claude -p; stopping run")
-        STATE_FLAGS["no_kmcp"] = True
-        return False, True
+    if no_kmcp:
+        STATE_FLAGS["no_kmcp_streak"] += 1
+        if STATE_FLAGS["no_kmcp_streak"] >= NO_KMCP_STOP_AFTER:
+            log(f"kmcp tools unavailable to claude -p {NO_KMCP_STOP_AFTER} times in a row; stopping run")
+            STATE_FLAGS["no_kmcp"] = True
+            return False, True
+        log(f"kmcp tools unavailable to claude -p for {sid}; retrying it next run, trying the next session")
+        return (not limit_hit), True
+    STATE_FLAGS["no_kmcp_streak"] = 0
     return (not limit_hit), True
 
 
@@ -488,10 +540,35 @@ def on_close(cfg, sid: str) -> int:
     return NO_KMCP_EXIT if STATE_FLAGS["no_kmcp"] else 0
 
 
+def _checkpoint():
+    """scripts/checkpoint.py bound to THIS module (one STATE_FLAGS, one ledger)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("csd_checkpoint", Path(__file__).with_name("checkpoint.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    me = sys.modules.get(__name__)
+    if me is None:  # loaded from a file spec (tests): a live view of this module's globals
+        g = globals()
+        me = type("_Self", (), {"__getattr__": lambda self, k: g[k]})()
+    mod.bind(me)
+    return mod
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    for k, v in DEFAULTS.items():
+    cp = _checkpoint()
+    for k, v in {**DEFAULTS, **cp.CP_DEFAULTS}.items():
         ap.add_argument("--" + k.replace("_", "-"), type=type(v), default=v)
+    ap.add_argument("--checkpoint", action="store_true",
+                    help="run the live checkpoint now (with --dry-run: print candidates, "
+                         "bundles and what would be typed; write nothing)")
+    ap.add_argument("--no-checkpoint", action="store_true",
+                    help="hourly run: skip the scheduled checkpoint")
+    ap.add_argument("--checkpoint-switch", nargs="+", metavar=("WHAT", "SID"),
+                    help="WHAT on|off [SID]: WHAT is disabled or inject.enabled (global), "
+                         "or off / noinject with a session uuid")
+    ap.add_argument("--checkpoint-hook", metavar="SID",
+                    help="print the SessionStart(compact) rehydration text for SID (<= 9K chars)")
     ap.add_argument("--dry-run", action="store_true", help="list candidates, run nothing")
     ap.add_argument("--only", help="summarize this one session id (ignores since/idle filters); "
                                    "a summarized session gets its next continuation pass")
@@ -504,6 +581,13 @@ def main() -> int:
     for d in (STATE, WORK, DIGESTS, RUNS):
         d.mkdir(parents=True, exist_ok=True)
         d.chmod(0o700)  # tighten dirs created earlier under a looser umask
+    if cfg.checkpoint_switch:
+        what, state, *rest = cfg.checkpoint_switch + [None] * 2
+        print(cp.set_switch(what, rest[0] if rest else None, state == "on"))
+        return 0
+    if cfg.checkpoint_hook:
+        print(cp.hook_context(cfg.checkpoint_hook, cfg.checkpoint_budget_tokens), end="")
+        return 0
     if cfg.on_close:
         return on_close(cfg, cfg.on_close)
     lock = LOCK.open("w")
@@ -513,6 +597,8 @@ def main() -> int:
         log("previous run still active; exiting")
         return 0
 
+    if cfg.checkpoint:
+        return cp.run(cfg, dry_run=cfg.dry_run)
     ledger = read_ledger()
     if cfg.only:
         paths = [p for p in PROJECTS.glob(f"*/{cfg.only}.jsonl") if p.parent.name not in SKIP_PROJECT_DIRS]
@@ -540,6 +626,11 @@ def main() -> int:
         ran += ran_worker
         if not keep_going:
             break
+    if not cfg.only and not cfg.no_checkpoint and not STATE_FLAGS["no_kmcp"]:
+        try:
+            cp.scheduled(cfg)  # every --checkpoint-interval-min, under this run's lock
+        except Exception as exc:  # noqa: BLE001 - the hourly run's own result stands
+            log(f"checkpoint failed: {type(exc).__name__}: {exc}")
     return NO_KMCP_EXIT if STATE_FLAGS["no_kmcp"] else 0
 
 

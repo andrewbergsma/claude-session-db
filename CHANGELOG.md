@@ -19,6 +19,14 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.36.1] - 2026-12-01
+
+### Fixed
+
+- `ensure_gate_objects` bound `lock_timeout` as a query parameter; `SET` takes none
+  (server-side binding: syntax error at `$1`), so the reconcile self-heal (and the
+  3.36.0 reason-CHECK widening) failed. The timeout is now an inlined integer literal.
+
 ## [3.36.0] - 2026-12-01
 
 ### Added

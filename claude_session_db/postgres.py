@@ -1887,7 +1887,7 @@ class SessionArchive:
             if row is None or "few_prompts" in row[0]:
                 return False
             with conn.cursor() as cur:
-                cur.execute("SET LOCAL lock_timeout = %s", (f"{lock_timeout_ms}ms",))
+                cur.execute(f"SET LOCAL lock_timeout = '{int(lock_timeout_ms)}ms'")  # SET takes no bind params
                 cur.execute("ALTER TABLE summary_state DROP CONSTRAINT summary_state_reason_check")
                 cur.execute("ALTER TABLE summary_state ADD CONSTRAINT summary_state_reason_check "
                             "CHECK (reason IN ('empty', 'meta_run', 'trivial', 'grown', 'natkey', "
@@ -1895,7 +1895,7 @@ class SessionArchive:
             conn.commit()
             return True
         with conn.cursor() as cur:
-            cur.execute("SET LOCAL lock_timeout = %s", (f"{lock_timeout_ms}ms",))
+            cur.execute(f"SET LOCAL lock_timeout = '{int(lock_timeout_ms)}ms'")  # SET takes no bind params
         # force_ddl: the fingerprint gate would otherwise skip the DDL when the
         # schema text is unchanged but an object was dropped by hand.
         self.initialize(force_ddl=True)

@@ -19,6 +19,14 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.36.5] - 2026-12-01
+
+### Fixed
+
+- `--drain`: a continuation pass that returns `none` (trivial window) re-stamps the
+  archive from the newest pass that names an entry, so a grown session leaves the
+  queue. `covered_by` returns that pass's number, not the `none` pass's.
+
 ## [3.36.4] - 2026-12-01
 
 ### Fixed

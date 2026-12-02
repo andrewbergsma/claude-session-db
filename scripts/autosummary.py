@@ -613,13 +613,14 @@ def covered_by(cfg, path: Path, recs: list[dict]) -> tuple[int, str] | None:
         return None
     latest = max(oks, key=lambda r: (parse_ts(r.get("watermark") or r.get("ts")) or
                                      dt.datetime.min.replace(tzinfo=dt.timezone.utc)))
-    ref = next((_ref(r) for r in sorted(oks, key=_pass, reverse=True) if _ref(r)), None)
+    with_ref = [r for r in oks if _ref(r)]
     wm = parse_ts(latest.get("watermark") or latest.get("ts"))
-    if ref is None or wm is None:
+    if not with_ref or wm is None:
         return None
     if inspect_transcript(path, wm).new_prompts >= cfg.min_delta_prompts:
         return None
-    return max(_pass(r) for r in oks), ref
+    best = max(with_ref, key=_pass)  # the newest pass that names an entry ("none" passes do not)
+    return _pass(best), _ref(best)
 
 
 class Drain:
@@ -717,7 +718,10 @@ class Drain:
                 elif ref:
                     self.bump("stamp-failed")
             elif not ref:
-                self.bump("ok-none")
+                self.bump("ok-none")  # trivial window: the prior pass still covers it
+                cov = covered_by(self.cfg, path, read_ledger().get(sid, []))
+                if cov:
+                    self.bump("stamp-ok" if self.restamp(sid, *cov) else "stamp-failed")
             else:
                 self.bump("summarized")
                 try:

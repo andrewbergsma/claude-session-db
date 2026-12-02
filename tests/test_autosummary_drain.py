@@ -170,3 +170,10 @@ def test_restamp_always_runs_mark_summarized(auto, monkeypatch):
                            ensure_stamp=lambda *a: pytest.fail("ensure_stamp skips a known pass"))
     assert d.restamp(SID, 3, "a:session/x/y")
     assert calls == [["mark-summarized", SID, "--app", "a", "--path", "session/x/y", "--pass", "3"]]
+
+
+def test_covered_by_skips_a_none_pass_for_the_pass_number(auto, tmp_path):
+    path = _transcript(tmp_path, ["2026-11-26T10:00:00Z"])
+    recs = [{"status": "ok", "pass": 1, "result": "a:session/x/one", "watermark": "2026-11-26T10:30:00Z"},
+            {"status": "ok", "pass": 2, "result": "none", "watermark": "2026-11-26T12:00:00Z"}]
+    assert auto.covered_by(SimpleNamespace(min_delta_prompts=1), path, recs) == (1, "a:session/x/one")

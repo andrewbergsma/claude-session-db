@@ -139,7 +139,8 @@ def test_failed_stamp_never_compacts(cp, tmp_path, monkeypatch):
 
     def fake_summarize(c, job):
         cp.A.append_ledger({"session_id": SID, "status": "ok", "pass": 1,
-                            "result": "infra:session/2026-12-01/x", "stamp": "failed"})
+                            "result": "infra:session/2026-12-01/x", "stamp": "failed",
+                            "worker_session": "w1"})
         return True, True
     monkeypatch.setattr(cp.A, "summarize", fake_summarize)
     monkeypatch.setattr(cp, "ensure_stamp", lambda s, n, r: False)
@@ -236,3 +237,23 @@ def test_due_now_interval(cp):
     (cp.cp_dir()).mkdir(parents=True, exist_ok=True)
     (cp.cp_dir() / "last_run").write_text(cp.A.now_utc().isoformat())
     assert not cp.due_now(120)
+
+
+def test_precheck_duplicate_is_not_treated_as_a_new_pass(cp, tmp_path, monkeypatch):
+    reg(tmp_path, 101, SID, status="idle", tmux="s:@1.%5", entrypoint="cli")
+    tx(tmp_path, SID, TWO)
+    cp.set_switch("inject.enabled", None, True)
+
+    def fake_summarize(c, job):  # reconcile_with_kmcp found a hand-run pass: no worker ran
+        cp.A.append_ledger({"session_id": SID, "status": "ok", "pass": 4, "note": "precheck",
+                            "result": "duplicate infra:session/2026-12-01/x", "stamp": "skipped"})
+        return True, False
+    monkeypatch.setattr(cp.A, "summarize", fake_summarize)
+    stamped = []
+    monkeypatch.setattr(cp, "ensure_stamp", lambda s, n, r: stamped.append(r) or True)
+    sent = []
+    monkeypatch.setattr(cp, "inject_all", lambda ready, t: sent.extend(ready))
+    monkeypatch.setattr(cp, "_pid_alive", lambda p: True)
+    c = SimpleNamespace(**{**vars(cfg()), **cp.CP_DEFAULTS})
+    cp.run(c, exclude_pids=set())
+    assert stamped == [] and sent == []

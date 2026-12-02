@@ -46,7 +46,14 @@ def test_no_kmcp_result_exits_nonzero(auto, tmp_path, monkeypatch):
             {"result": "RESULT: no-kmcp | stamp: skipped", "is_error": False}))
 
     monkeypatch.setattr(auto.subprocess, "run", fake)
+    monkeypatch.setitem(auto.STATE_FLAGS, "no_kmcp_streak", 0)
     cfg = SimpleNamespace(mode="capture", model="sonnet", timeout_s=5)
+    # one no-kmcp reply: that session is retried next run, the run goes on
+    assert auto.summarize(cfg, job) == (True, True)
+    assert auto.STATE_FLAGS["no_kmcp"] is False
+    rec = json.loads((tmp_path / "ledger.jsonl").read_text().splitlines()[-1])
+    assert rec["status"] == "no-kmcp"          # not "failed": no attempt is spent
+    # a second in a row: the connector is down, stop the run and exit nonzero
     assert auto.summarize(cfg, job) == (False, True)
     assert auto.STATE_FLAGS["no_kmcp"] is True
     assert auto.NO_KMCP_EXIT != 0

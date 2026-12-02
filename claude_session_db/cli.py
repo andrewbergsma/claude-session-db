@@ -125,10 +125,22 @@ _MIN_IDLE_HELP = (
 @click.option("--min-idle", "min_idle_s", type=_Duration(), default=DEFAULT_MIN_IDLE_S,
               show_default="6h", help=_MIN_IDLE_HELP)
 @click.option("-q", "--quiet", is_flag=True, help="Suppress per-file progress.")
+@click.option("--session", "session_id", default=None,
+              help="Ingest ONLY this session (main file + sidechains), past the cold "
+                   "gate, incrementally. For the checkpoint/autosummary stamp; "
+                   "refused with --force/--rebuild.")
 @click.pass_context
 def ingest(ctx: click.Context, rebuild: bool, force: bool, min_idle_s: int,
-           quiet: bool) -> None:
+           quiet: bool, session_id: str | None) -> None:
     """Sync cold session JSONL into the archive (mtime-based, cold-gated)."""
+    if session_id is not None:
+        if force or rebuild:
+            raise click.UsageError("--session is incremental only; it refuses --force/--rebuild")
+        stats = SessionSync(dsn=ctx.obj["dsn"], verbose=not quiet).sync_session(session_id)
+        click.echo(stats)
+        if not stats.files_found:
+            raise SystemExit(1)
+        return
     sync = SessionSync(dsn=ctx.obj["dsn"], verbose=not quiet)
     stats = sync.sync_all(force=force, rebuild=rebuild, min_idle_s=min_idle_s)
     click.echo(stats)

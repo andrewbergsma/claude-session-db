@@ -35,6 +35,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -48,6 +49,9 @@ DIGESTS = STATE / "digests"
 RUNS = STATE / "runs"
 LEDGER = STATE / "ledger.jsonl"
 LOCK = STATE / "run.lock"
+CLAIMS = STATE / "claims"          # per-session flock: shared by every path that runs a worker
+DRAIN_LOCK = STATE / "drain.lock"  # one backlog drain at a time
+REHYDRATED = HOME / ".local" / "state" / "claude-session-db" / "rehydrated"  # csd rehydrate output
 CSD = "/Users/andrew/GitHub/claude-session-db/.venv/bin/csd"
 CLAUDE = str(HOME / ".local" / "bin" / "claude")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -121,6 +125,7 @@ _SELECT_RE = re.compile(r'ToolSearch \(query "select:((?:mcp__claude_ai_kmcp__\w
 # --max-attempts); NO_KMCP_STOP_AFTER in a row stops the run (the connector is down).
 # dry: a dry run writes nothing, the ledger included.
 STATE_FLAGS = {"no_kmcp": False, "no_kmcp_streak": 0, "dry": False}
+_MUTEX = threading.Lock()  # ledger appends and STATE_FLAGS under --drain --jobs N
 NO_KMCP_EXIT = 3
 NO_KMCP_STOP_AFTER = 2
 ENV_FILE = HOME / ".config" / "claude-session-db" / "env"
@@ -161,8 +166,50 @@ def append_ledger(rec: dict) -> None:
     if STATE_FLAGS.get("dry"):
         return
     rec = {"ts": now_utc().isoformat(), **rec}
-    with LEDGER.open("a") as fh:
-        fh.write(json.dumps(rec) + "\n")
+    line = json.dumps(rec) + "\n"
+    with _MUTEX:
+        # one O_APPEND write per record: safe across threads and across processes
+        fd = os.open(LEDGER, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+
+
+class claim:
+    """Per-session claim: a non-blocking flock on CLAIMS/<sid>.lock.
+
+    Every worker path (hourly/600 s tick, on-close, checkpoint, post-compact, drain)
+    goes through summarize(), which runs only while holding this claim and re-reads
+    the ledger under it, so two processes or threads can never summarize the same
+    session pass. Released by the OS if the holder dies."""
+
+    def __init__(self, sid: str):
+        self.sid, self.fh = sid, None
+
+    def __enter__(self) -> bool:
+        CLAIMS.mkdir(parents=True, exist_ok=True)
+        self.fh = (CLAIMS / f"{self.sid}.lock").open("w")
+        try:
+            fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            self.fh.close()
+            self.fh = None
+            return False
+
+    def __exit__(self, *exc) -> None:
+        if self.fh is not None:
+            fcntl.flock(self.fh, fcntl.LOCK_UN)
+            self.fh.close()
+
+
+def done_since_planned(sid: str, n: int) -> dict | None:
+    """An ok ledger record covering pass >= n: another process finished it first."""
+    for r in reversed(read_ledger().get(sid, [])):
+        if r.get("status") == "ok" and _pass(r) >= n:
+            return r
+    return None
 
 
 def live_session_ids() -> set[str]:
@@ -418,11 +465,24 @@ def ingest_session(sid: str) -> bool:
 def summarize(cfg, job: Job) -> tuple[bool, bool]:
     """Run one worker. Returns (keep_going, ran_worker); keep_going False on a usage limit
     or on NO_KMCP_STOP_AFTER consecutive no-kmcp replies."""
+    with claim(job.sid) as held:
+        if not held:
+            log(f"skip  {job.sid}: claimed by another autosummary run")
+            return True, False
+        prior = done_since_planned(job.sid, job.n)
+        if prior is not None:
+            log(f"skip  {job.sid} pass {job.n}: already done ({prior.get('result')})")
+            return True, False
+        return _summarize_claimed(cfg, job)
+
+
+def _summarize_claimed(cfg, job: Job) -> tuple[bool, bool]:
     job = reconcile_with_kmcp(cfg, job)
     if job is None:
         return True, False
     sid, path, cwd, n = job.sid, job.path, job.cwd, job.n
-    ingest_session(sid)
+    if REHYDRATED not in path.parents:  # a rehydrated transcript is already archived
+        ingest_session(sid)
     digest = DIGESTS / f"{sid}-p{n}.txt"
     cmd = [CSD, "digest", sid, "--cr", "--out", str(digest)]
     if n > 1:
@@ -474,9 +534,12 @@ def summarize(cfg, job: Job) -> tuple[bool, bool]:
     rec = {"session_id": sid, "pass": n, "secs": secs, "exit": r.returncode,
            "cost_usd": out.get("total_cost_usd"), "turns": out.get("num_turns"),
            "worker_session": out.get("session_id")}
-    limit_hit = bool(re.search(r"usage limit|rate limit|spend limit|429", text + r.stderr, re.I))
     no_kmcp = bool(m and m.group(1) == "no-kmcp")
-    if r.returncode == 0 and not out.get("is_error") and m and not no_kmcp:
+    worker_ok = r.returncode == 0 and not out.get("is_error") and bool(m) and not no_kmcp
+    # Only a failed run can be a limit: a good reply may itself mention "rate limit".
+    limit_hit = not worker_ok and bool(re.search(
+        r"usage limit|rate limit|spend limit|\b429\b|quota", text + r.stderr, re.I))
+    if worker_ok:
         # "none" (nothing substantive in the window) is ok too: the watermark still advances.
         rec.update(status="ok", result=m.group(1), stamp=m.group(2), watermark=job.last_ts)
     elif no_kmcp:
@@ -488,16 +551,186 @@ def summarize(cfg, job: Job) -> tuple[bool, bool]:
                    error=(text or r.stderr)[-400:])
     append_ledger(rec)
     log(f"done  {sid} pass {n} {rec['status']} {rec.get('result')} stamp={rec.get('stamp')} {secs}s cost={rec['cost_usd']}")
-    if no_kmcp:
-        STATE_FLAGS["no_kmcp_streak"] += 1
-        if STATE_FLAGS["no_kmcp_streak"] >= NO_KMCP_STOP_AFTER:
-            log(f"kmcp tools unavailable to claude -p {NO_KMCP_STOP_AFTER} times in a row; stopping run")
-            STATE_FLAGS["no_kmcp"] = True
-            return False, True
-        log(f"kmcp tools unavailable to claude -p for {sid}; retrying it next run, trying the next session")
-        return (not limit_hit), True
-    STATE_FLAGS["no_kmcp_streak"] = 0
+    if limit_hit:
+        log(f"usage/rate limit reported by the worker for {sid}; stopping run")
+    with _MUTEX:
+        if no_kmcp:
+            STATE_FLAGS["no_kmcp_streak"] += 1
+            if STATE_FLAGS["no_kmcp_streak"] >= NO_KMCP_STOP_AFTER:
+                log(f"kmcp tools unavailable to claude -p {NO_KMCP_STOP_AFTER} times in a row; stopping run")
+                STATE_FLAGS["no_kmcp"] = True
+                return False, True
+            log(f"kmcp tools unavailable to claude -p for {sid}; retrying it next run, trying the next session")
+            return (not limit_hit), True
+        STATE_FLAGS["no_kmcp_streak"] = 0
     return (not limit_hit), True
+
+
+# --- backlog drain ---------------------------------------------------------------
+
+DRAIN_EXIT_STOPPED = 4
+STAMP_FAIL_STOP_RATE = 0.05
+STAMP_FAIL_MIN_SAMPLE = 10
+
+
+def transcript_for(sid: str) -> tuple[Path | None, bool]:
+    """(path, rehydrated): the on-disk JSONL, else one rebuilt from the archive."""
+    paths = [p for p in PROJECTS.glob(f"*/{sid}.jsonl") if p.parent.name not in SKIP_PROJECT_DIRS]
+    if paths:
+        return paths[0], False
+    cached = REHYDRATED / f"{sid}.jsonl"
+    if cached.exists():
+        return cached, True
+    try:
+        r = csd_db(["rehydrate", sid], timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"rehydrate {sid}: {type(exc).__name__}")
+        return None, False
+    if r.returncode != 0:
+        log(f"rehydrate {sid}: exit {r.returncode}: {(r.stderr or r.stdout).strip()[-200:]}")
+        return None, False
+    return (cached if cached.exists() else None), True
+
+
+class Drain:
+    """Run a list of sessions through capture mode, N workers at a time.
+
+    Shares the per-session claim and the ledger with the 600 s tick (which keeps its
+    own run.lock and checkpoint), so neither can summarize a session the other holds
+    or has finished. Stops dispatching on a usage/rate limit, repeated no-kmcp, any
+    duplicate kmcp session entry, or a stamp-failure rate above 5%."""
+
+    def __init__(self, cfg, sids: list[str], exclude: set[str]):
+        self.cfg, self.sids, self.exclude = cfg, sids, exclude
+        self.stop = threading.Event()
+        self.reason = ""
+        self.c: dict[str, int] = {}
+        self.cp = None
+
+    def bump(self, k: str) -> None:
+        with _MUTEX:
+            self.c[k] = self.c.get(k, 0) + 1
+
+    def halt(self, why: str) -> None:
+        if not self.stop.is_set():
+            self.reason = why
+            self.stop.set()
+            log(f"drain STOP: {why}")
+
+    def one(self, sid: str) -> None:
+        if self.stop.is_set():
+            return
+        if sid in self.exclude:
+            self.bump("excluded")
+            return
+        path, rehydrated = transcript_for(sid)
+        if path is None:
+            self.bump("no-transcript")
+            return
+        if not rehydrated and path.stat().st_mtime > time.time() - self.cfg.min_idle_min * 60:
+            self.bump("not-idle")
+            return
+        job = plan(self.cfg, sid, path, read_ledger().get(sid, []), via="drain")
+        if job is None:
+            self.bump("not-due")  # ledger skip/ok/capped, or below the prompt floor
+            return
+        try:
+            before = {ref for ref, _ in existing_summaries(sid)}
+        except Exception as exc:  # noqa: BLE001 - kmcp unreachable: do not write blind
+            log(f"drain {sid}: kmcp precheck unavailable ({exc}); skipped")
+            self.bump("precheck-unavailable")
+            return
+        t0 = now_utc()
+        keep_going, ran = summarize(self.cfg, job)
+        recs = [r for r in read_ledger().get(sid, []) if (parse_ts(r.get("ts")) or t0) >= t0
+                and r.get("status") in ("ok", "failed", "no-kmcp")]
+        rec = recs[-1] if recs else {}
+        if not ran:
+            pre = next((r for r in reversed(recs) if r.get("note") == "precheck"), None)
+            if pre:  # already in kmcp, nothing new: clear the archive gate with that entry
+                self.bump("skipped-duplicate")
+                ref = _ref(pre)
+                if ref and not self.cp.ensure_stamp(sid, _pass(pre), ref):
+                    self.bump("stamp-failed")
+                else:
+                    self.bump("stamp-ok")
+            else:
+                self.bump("skipped")
+        elif rec.get("status") == "ok":
+            ref = _ref(rec)
+            if str(rec.get("result") or "").startswith("duplicate"):
+                self.bump("skipped-duplicate")  # the worker's own check found it: nothing written
+                if ref and self.cp.ensure_stamp(sid, _pass(rec), ref):
+                    self.bump("stamp-ok")
+                elif ref:
+                    self.bump("stamp-failed")
+            elif not ref:
+                self.bump("ok-none")
+            else:
+                self.bump("summarized")
+                try:
+                    after = {r for r, _ in existing_summaries(sid)}
+                except Exception:  # noqa: BLE001
+                    after = None
+                if after is not None:
+                    new = after - before
+                    if ref not in after:
+                        self.bump("verify-missing")
+                        log(f"drain {sid}: worker reported {ref} but kmcp has no entry with this session_id")
+                    if len(new) > 1:
+                        self.bump("duplicate")
+                        self.halt(f"duplicate kmcp session entries for {sid}: {sorted(new)}")
+                if self.cp.ensure_stamp(sid, _pass(rec), ref):
+                    self.bump("stamp-ok")
+                else:
+                    self.bump("stamp-failed")
+        elif rec.get("status") == "no-kmcp":
+            self.bump("no-kmcp")
+        else:
+            self.bump("failed")
+        with _MUTEX:
+            ok, bad = self.c.get("stamp-ok", 0), self.c.get("stamp-failed", 0) + self.c.get("verify-missing", 0)
+        if ok + bad >= STAMP_FAIL_MIN_SAMPLE and bad / (ok + bad) > STAMP_FAIL_STOP_RATE:
+            self.halt(f"stamp/verify failures {bad}/{ok + bad} exceed {STAMP_FAIL_STOP_RATE:.0%}")
+        if STATE_FLAGS["no_kmcp"]:
+            self.halt("repeated no-kmcp")
+        elif not keep_going:
+            self.halt("usage/rate limit")
+
+    def run(self) -> int:
+        from concurrent.futures import ThreadPoolExecutor
+        self.cp = _checkpoint()
+        log(f"drain: {len(self.sids)} sessions, jobs={self.cfg.jobs}, model={self.cfg.model}, "
+            f"mode={self.cfg.mode}")
+        t0 = time.time()
+        with ThreadPoolExecutor(max_workers=self.cfg.jobs) as ex:
+            for fut in [ex.submit(self.one, sid) for sid in self.sids]:
+                try:
+                    fut.result()
+                except Exception as exc:  # noqa: BLE001 - one session never sinks the drain
+                    log(f"drain worker error: {type(exc).__name__}: {exc}")
+                    self.bump("error")
+        log(f"drain done in {round(time.time() - t0)}s: "
+            + " ".join(f"{k}={v}" for k, v in sorted(self.c.items()))
+            + (f" STOPPED: {self.reason}" if self.reason else ""))
+        print(json.dumps({"counts": self.c, "stopped": self.reason or None,
+                          "secs": round(time.time() - t0)}), flush=True)
+        return DRAIN_EXIT_STOPPED if self.reason else 0
+
+
+def drain_main(cfg) -> int:
+    lock = DRAIN_LOCK.open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("another drain is running; exiting")
+        return 0
+    src = sys.stdin if cfg.drain == "-" else open(cfg.drain)
+    sids = [ln.split()[0] for ln in src.read().splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#") and UUID_RE.match(ln.split()[0])]
+    sids = list(dict.fromkeys(sids))[:cfg.limit or None]
+    exclude = set(cfg.exclude or []) | live_session_ids()
+    return Drain(cfg, sids, exclude).run()
 
 
 def on_close(cfg, sid: str) -> int:
@@ -589,6 +822,14 @@ def main() -> int:
     ap.add_argument("--fallback-every-min", type=int, default=55,
                     help="launchd ticks every 600 s; the idle-transcript fallback runs this often")
     ap.add_argument("--dry-run", action="store_true", help="list candidates, run nothing")
+    ap.add_argument("--drain", metavar="FILE",
+                    help="backlog drain: summarize the session ids in FILE ('-' = stdin), "
+                         "--jobs at a time; ignores since; a missing transcript is rebuilt "
+                         "from the archive (csd rehydrate). Exit 4 when a stop condition fired")
+    ap.add_argument("--jobs", type=int, default=8, help="--drain: parallel workers (default 8)")
+    ap.add_argument("--limit", type=int, default=0, help="--drain: only the first N ids (canary)")
+    ap.add_argument("--exclude", action="append", metavar="SID",
+                    help="--drain: never touch this session (repeatable; live ones are always excluded)")
     ap.add_argument("--only", help="summarize this one session id (ignores since/idle filters); "
                                    "a summarized session gets its next continuation pass")
     ap.add_argument("--on-close", metavar="SID",
@@ -621,6 +862,8 @@ def main() -> int:
         return cp.inject_only(cfg, cfg.checkpoint_inject)
     if cfg.on_close:
         return on_close(cfg, cfg.on_close)
+    if cfg.drain:
+        return drain_main(cfg)
     lock = LOCK.open("w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

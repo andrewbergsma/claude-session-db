@@ -19,6 +19,35 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.36.0] - 2026-12-01
+
+### Added
+
+- `autosummary --drain FILE --jobs N [--limit N] [--exclude SID]`: clear a backlog of
+  session ids in parallel (capture mode). Holds its own `drain.lock`, not the tick's
+  `run.lock`, so the 600 s tick and its live checkpoint keep running. Per session:
+  kmcp precheck (exact session_id), `csd ingest --session`, one worker, then the stamp
+  is confirmed in `summary_passes` (re-stamped once if absent) and the kmcp entry
+  re-checked: a second new entry for the session stops the drain. Also stops on a
+  usage/rate limit, repeated no-kmcp, or stamp/verify failures above 5%; exit 4. A
+  session already in kmcp with nothing new is stamped from that entry instead of
+  re-summarized.
+- Per-session claim (`claims/<sid>.lock`, non-blocking flock) taken by every worker
+  path inside `summarize()`, with the ledger re-read under it: the tick, on-close,
+  checkpoint and a drain can never summarize the same session pass twice. Ledger
+  appends are one O_APPEND write per record.
+- `csd rehydrate SID`: rebuild a session's JSONL from the archive's verbatim
+  `messages.raw` into `~/.local/state/claude-session-db/rehydrated/` (0600) when the
+  transcript is gone from disk; `csd digest` resolves it as its last fallback.
+- `reconcile-summaries` reasons `headless` (entrypoint not `cli`) and `few_prompts`
+  (< 2 user prompts) under `not_required`, matching the autosummary eligibility rule;
+  the reason CHECK is widened in place by the reconcile self-heal (guarded, once).
+
+### Fixed
+
+- A usage/rate-limit stop is only inferred from a failed worker run: a successful
+  reply that mentions "rate limit" no longer stops the run.
+
 ## [3.35.0] - 2026-12-01
 
 ### Changed

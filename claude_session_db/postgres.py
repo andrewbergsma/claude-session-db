@@ -858,7 +858,8 @@ ON CONFLICT (service_tier) DO NOTHING;
 CREATE TABLE IF NOT EXISTS summary_state (
     session_id  TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
     state       TEXT NOT NULL CHECK (state IN ('summarized', 'not_required', 'pending')),
-    reason      TEXT CHECK (reason IN ('empty', 'meta_run', 'trivial', 'grown', 'natkey')),
+    reason      TEXT CHECK (reason IN ('empty', 'meta_run', 'trivial', 'grown', 'natkey',
+                                       'headless', 'few_prompts')),
     kmcp_application TEXT,   -- where the summary entry lives (when summarized)
     kmcp_path        TEXT,
     -- Re-eval watermark: archive message_count/leaf at the time the session was
@@ -873,18 +874,20 @@ CREATE TABLE IF NOT EXISTS summary_state (
 CREATE INDEX IF NOT EXISTS idx_summary_state_state ON summary_state(state);
 
 -- Migration (idempotent, guarded): widen reason to allow 'natkey' (natural-key
--- fallback provenance) on a pre-existing table. Guarded by a catalog check so the
+-- fallback provenance, v5) and 'headless' / 'few_prompts' (3.36.0: the autosummary
+-- eligibility rule) on a pre-existing table. Guarded by a catalog check so the
 -- ACCESS EXCLUSIVE ALTER fires exactly once, not on every initialize().
 DO $$
 BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'summary_state_reason_check'
-          AND pg_get_constraintdef(oid) LIKE '%natkey%'
+          AND pg_get_constraintdef(oid) LIKE '%few_prompts%'
     ) THEN
         ALTER TABLE summary_state DROP CONSTRAINT IF EXISTS summary_state_reason_check;
         ALTER TABLE summary_state ADD CONSTRAINT summary_state_reason_check
-            CHECK (reason IN ('empty', 'meta_run', 'trivial', 'grown', 'natkey'));
+            CHECK (reason IN ('empty', 'meta_run', 'trivial', 'grown', 'natkey',
+                              'headless', 'few_prompts'));
     END IF;
 END $$;
 """
@@ -1876,7 +1879,21 @@ class SessionArchive:
                         "to_regclass('public.v_unsummarized') IS NOT NULL")
             has_table, has_view = cur.fetchone()
         if has_table and has_view:
-            return False
+            # 3.36.0 reasons (headless, few_prompts): widen the CHECK in place, once.
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                            "WHERE conname = 'summary_state_reason_check'")
+                row = cur.fetchone()
+            if row is None or "few_prompts" in row[0]:
+                return False
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = %s", (f"{lock_timeout_ms}ms",))
+                cur.execute("ALTER TABLE summary_state DROP CONSTRAINT summary_state_reason_check")
+                cur.execute("ALTER TABLE summary_state ADD CONSTRAINT summary_state_reason_check "
+                            "CHECK (reason IN ('empty', 'meta_run', 'trivial', 'grown', 'natkey', "
+                            "'headless', 'few_prompts'))")
+            conn.commit()
+            return True
         with conn.cursor() as cur:
             cur.execute("SET LOCAL lock_timeout = %s", (f"{lock_timeout_ms}ms",))
         # force_ddl: the fingerprint gate would otherwise skip the DDL when the

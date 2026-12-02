@@ -639,10 +639,16 @@ def run(cfg, dry_run: bool = False, exclude_pids: set[int] | None = None) -> int
                 note += f"\n    hook text (SessionStart compact): {len(hook_context(sid, bundle=bundle))} chars"
             print("\n".join(describe(c, bundle, note)), flush=True)
             continue
+        t_start = A.now_utc()
         keep_going, ran = A.summarize(wcfg, c.job)
         rec = last_ok(sid) or {}
-        ref = A._ref(rec) if rec.get("status") == "ok" else None
-        if not ref:
+        fresh = (ran and rec.get("worker_session") and rec.get("note") != "precheck"
+                 and (A.parse_ts(rec.get("ts")) or t_start) >= t_start)
+        ref = A._ref(rec) if fresh and rec.get("status") == "ok" else None
+        if not fresh:
+            A.log(f"checkpoint {sid}: no worker pass this cycle (already captured in kmcp or "
+                  f"skipped); no compact")
+        elif not ref:
             A.log(f"checkpoint {sid}: no new session entry ({rec.get('status')} {rec.get('result')}); no compact")
         elif not ensure_stamp(sid, int(rec.get("pass") or c.job.n), ref):
             A.log(f"checkpoint {sid}: stamp NOT confirmed in summary_passes; STOP (no compact)")

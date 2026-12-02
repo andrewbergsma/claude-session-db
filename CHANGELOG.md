@@ -19,6 +19,15 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.34.1] - 2026-12-01
+
+### Fixed
+
+- checkpoint: a kmcp precheck duplicate (a pass written outside the job, no worker run)
+  was reported as "stamped" and would have counted as a fresh capture. Only a worker
+  pass from this cycle is stamp-checked and can lead to a compact (first live run,
+  5e0bebac: no row written, the existing pass-4 row matched).
+
 ## [3.34.0] - 2026-12-01
 
 ### Added

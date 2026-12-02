@@ -112,3 +112,25 @@ def test_gate_self_heal_sets_lock_timeout_without_bind_params():
     from claude_session_db import postgres
     src = inspect.getsource(postgres.SessionArchive.ensure_gate_objects)
     assert "lock_timeout = %s" not in src
+
+
+def test_kcli_retries_a_startup_race(auto, monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        ok = len(calls) >= 2
+        return SimpleNamespace(returncode=0 if ok else 1, stdout='{"results": []}' if ok else "",
+                               stderr="" if ok else "UniqueViolationError")
+    monkeypatch.setattr(auto.subprocess, "run", fake_run)
+    monkeypatch.setattr(auto.time, "sleep", lambda s: None)
+    assert auto._kcli("search", {}) == {"results": []}
+    assert len(calls) == 2
+
+
+def test_kcli_gives_up_after_its_attempts(auto, monkeypatch):
+    monkeypatch.setattr(auto.subprocess, "run",
+                        lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="", stderr="boom"))
+    monkeypatch.setattr(auto.time, "sleep", lambda s: None)
+    with pytest.raises(RuntimeError):
+        auto._kcli("search", {})

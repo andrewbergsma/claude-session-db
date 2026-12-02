@@ -377,13 +377,25 @@ def candidates(cfg, ledger) -> list[Job]:
 KCLI = str(HOME / ".local" / "bin" / "knowledge-cli")
 
 
+_KCLI_LOCK = threading.Lock()
+KCLI_ATTEMPTS = 3
+
+
 def _kcli(tool: str, args: dict):
+    """One knowledge-cli call. Serialized in-process: concurrent knowledge-cli starts
+    race on their own startup DDL (UniqueViolation on pg_type, seen with --drain
+    --jobs 8); retried for the same race against another process (the 600 s tick)."""
     env = {**os.environ, "KNOWLEDGE_ALLOW_UNAUTH_LOCAL": "1"}  # local trusted read-only lookups
-    r = subprocess.run([KCLI, "call", tool, json.dumps(args)], capture_output=True,
-                       text=True, timeout=60, env=env)
-    if r.returncode != 0:
-        raise RuntimeError((r.stderr or r.stdout)[-300:])
-    return json.loads(r.stdout)
+    err = ""
+    for attempt in range(KCLI_ATTEMPTS):
+        with _KCLI_LOCK:
+            r = subprocess.run([KCLI, "call", tool, json.dumps(args)], capture_output=True,
+                               text=True, timeout=60, env=env)
+        if r.returncode == 0:
+            return json.loads(r.stdout)
+        err = (r.stderr or r.stdout)[-300:]
+        time.sleep(1 + attempt * 2)
+    raise RuntimeError(err)
 
 
 def existing_summaries(sid: str) -> list[tuple[str, str]]:
@@ -637,7 +649,8 @@ class Drain:
         try:
             before = {ref for ref, _ in existing_summaries(sid)}
         except Exception as exc:  # noqa: BLE001 - kmcp unreachable: do not write blind
-            log(f"drain {sid}: kmcp precheck unavailable ({exc}); skipped")
+            last = (str(exc).strip().splitlines() or [""])[-1][:200]
+            log(f"drain {sid}: kmcp precheck unavailable ({last}); skipped, retry on a later drain")
             self.bump("precheck-unavailable")
             return
         t0 = now_utc()

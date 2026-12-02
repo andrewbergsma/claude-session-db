@@ -38,7 +38,7 @@ def cp(tmp_path, monkeypatch):
 
 
 def cfg(**kw):
-    base = dict(min_prompts=2, min_delta_prompts=1, max_attempts=2, dry_run=False, any_entrypoint=True)
+    base = dict(checkpoint_idle_min=30, min_prompts=2, min_delta_prompts=1, max_attempts=2, dry_run=False, any_entrypoint=True)
     return SimpleNamespace(**{**base, **kw})
 
 
@@ -58,7 +58,7 @@ def tx(tmp_path, sid, recs):
     return p
 
 
-TWO = [prompt("2026-12-01T10:00:00Z"), prompt("2026-12-01T10:05:00Z")]
+TWO = [prompt("2026-12-01T10:00:00Z"), prompt("2026-12-01T10:05:00Z")]  # long idle by now
 
 
 # --- candidates ---------------------------------------------------------------
@@ -175,15 +175,9 @@ def test_pack_priority_and_budget(cp):
     summary = [R("a:session/p1", "summary", 2000), R("a:session/p2", "summary", 3000)]
     related = [R("a:event/e", "rest", 100), R("a:lesson/l", "lesson", 4000),
                R("a:task/t", "open_task", 2000)]
-    load, rest = cp.pack(summary, related, budget=8000)
-    assert [r.ref for r in load] == ["a:session/p1", "a:session/p2", "a:task/t"]
+    load, rest = cp.pack(summary, related, budget=10000)   # target 0.85*10000-600 = 7900
+    assert [r.ref for r in load] == ["a:session/p2", "a:session/p1", "a:task/t"]  # newest pass first
     assert [r.ref for r in rest] == ["a:lesson/l", "a:event/e"]   # strict: priority kept
-
-
-def test_pack_always_loads_newest_summary(cp):
-    R = cp.Ref
-    load, rest = cp.pack([R("a:session/huge", "summary", 99999)], [], budget=100)
-    assert [r.ref for r in load] == ["a:session/huge"]
 
 
 def test_know_line_marks_path_only(cp):
@@ -198,7 +192,7 @@ def test_hook_context_is_capped(cp):
     b = {"load": [R(f"a:session/p{i}", "summary", 1) for i in range(500)], "paths": [], "tokens": 500}
     out = cp.hook_context(SID, bundle=b, max_chars=9000)
     assert len(out) <= 9000
-    assert "omitted for length" in out and "/know" in out
+    assert "omitted for length" in out and "know skill" in out
 
 
 # --- safe injection ----------------------------------------------------------------
@@ -232,28 +226,98 @@ def test_compact_seen_only_after_offset(cp, tmp_path):
     assert cp.compact_seen(p, off)
 
 
-def test_due_now_interval(cp):
-    assert cp.due_now(120)
-    (cp.cp_dir()).mkdir(parents=True, exist_ok=True)
-    (cp.cp_dir() / "last_run").write_text(cp.A.now_utc().isoformat())
-    assert not cp.due_now(120)
-
-
-def test_precheck_duplicate_is_not_treated_as_a_new_pass(cp, tmp_path, monkeypatch):
-    reg(tmp_path, 101, SID, status="idle", tmux="s:@1.%5", entrypoint="cli")
+def test_recently_active_session_is_not_due(cp, tmp_path):
+    reg(tmp_path, 101, SID)
     tx(tmp_path, SID, TWO)
-    cp.set_switch("inject.enabled", None, True)
+    now = cp.A.parse_ts("2026-12-01T10:20:00Z")        # 15 min after the last turn
+    due, notes = cp.candidates(cfg(), ledger={}, exclude_pids=set(), pid_alive=lambda p: True, now=now)
+    assert due == [] and "idle 15 min < 30" in notes[0]
+    now = cp.A.parse_ts("2026-12-01T10:36:00Z")
+    due, _ = cp.candidates(cfg(), ledger={}, exclude_pids=set(), pid_alive=lambda p: True, now=now)
+    assert [c.live.sid for c in due] == [SID]
 
-    def fake_summarize(c, job):  # reconcile_with_kmcp found a hand-run pass: no worker ran
-        cp.A.append_ledger({"session_id": SID, "status": "ok", "pass": 4, "note": "precheck",
-                            "result": "duplicate infra:session/2026-12-01/x", "stamp": "skipped"})
-        return True, False
-    monkeypatch.setattr(cp.A, "summarize", fake_summarize)
-    stamped = []
-    monkeypatch.setattr(cp, "ensure_stamp", lambda s, n, r: stamped.append(r) or True)
-    sent = []
-    monkeypatch.setattr(cp, "inject_all", lambda ready, t: sent.extend(ready))
-    monkeypatch.setattr(cp, "_pid_alive", lambda p: True)
-    c = SimpleNamespace(**{**vars(cfg()), **cp.CP_DEFAULTS})
-    cp.run(c, exclude_pids=set())
-    assert stamped == [] and sent == []
+
+def test_last_turn_ignores_non_turn_records(cp, tmp_path):
+    p = tx(tmp_path, SID, TWO + [{"type": "system", "timestamp": "2026-12-01T11:00:00Z"},
+                                 {"type": "user", "isSidechain": True, "timestamp": "2026-12-01T11:30:00Z"}])
+    assert cp.last_turn_ts(p) == cp.A.parse_ts("2026-12-01T10:05:00Z")
+
+
+def test_compact_summary_is_not_a_new_prompt(cp, tmp_path):
+    summ = {"type": "user", "isCompactSummary": True, "isVisibleInTranscriptOnly": True,
+            "timestamp": "2026-12-01T12:00:00Z",
+            "message": {"role": "user", "content": "This session is being continued..."}}
+    p = tx(tmp_path, SID, TWO + [summ])
+    info = cp.A.inspect_transcript(p, cp.A.parse_ts("2026-12-01T10:05:00Z"))
+    assert info.new_prompts == 0
+
+
+def test_pack_never_reaches_the_ceiling(cp):
+    R = cp.Ref
+    related = [R(f"a:event/e{i}", "rest", 5000) for i in range(30)]
+    load, rest = cp.pack([R("a:session/p", "summary", 3000)], related, budget=80000)
+    used = sum(r.tokens for r in load)
+    assert used + cp.LINE_OVERHEAD_TOK <= 80000 * cp.BUDGET_MARGIN
+    assert rest
+
+
+def test_oversized_summary_is_path_only(cp):
+    R = cp.Ref
+    load, rest = cp.pack([R("a:session/huge", "summary", 99999)], [], budget=80000)
+    assert load == [] and [r.ref for r in rest] == ["a:session/huge"]
+
+
+def test_know_line_says_no_hydration(cp):
+    line = cp.know_line({"load": [cp.Ref("a:session/p", "summary", 1)], "paths": [], "tokens": 1})
+    assert "do NOT hydrate" in line
+
+
+def test_precompact_hook_text(cp, capsys):
+    b = {"load": [cp.Ref("a:task/t", "open_task", 10)], "paths": [cp.Ref("a:lesson/l", "lesson", 5)], "tokens": 10}
+    (cp.cp_dir() / "bundles").mkdir(parents=True)
+    (cp.cp_dir() / "bundles" / f"{SID}.json").write_text(json.dumps(
+        {"load": [list(r) for r in b["load"]], "paths": [list(r) for r in b["paths"]]}))
+    c = SimpleNamespace(**cp.CP_DEFAULTS)
+    cp.hook_main(c, "precompact", json.dumps({"session_id": SID, "cwd": "/nonexistent"}))
+    out = capsys.readouterr().out
+    assert out.startswith("COMPACT INSTRUCTIONS") and "a:task/t" in out and "a:lesson/l" in out
+    assert len(out) <= 10000 and "DROP: tool output" in out
+
+
+def test_sessionstart_hook_emits_additional_context(cp, capsys, monkeypatch):
+    monkeypatch.setattr(cp, "hook_context", lambda sid, budget: "X" * 20000)
+    c = SimpleNamespace(**cp.CP_DEFAULTS)
+    cp.hook_main(c, "sessionstart", json.dumps({"session_id": SID, "source": "compact"}))
+    out = json.loads(capsys.readouterr().out)
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert out["hookSpecificOutput"]["hookEventName"] == "SessionStart" and len(ctx) <= 9000
+
+
+def test_sessionstart_hook_defers_to_own_compact(cp, capsys, monkeypatch):
+    monkeypatch.setattr(cp, "hook_context", lambda sid, budget: pytest.fail("must not build"))
+    cp.mark_compacting(SID, True)
+    cp.hook_main(SimpleNamespace(**cp.CP_DEFAULTS), "sessionstart", json.dumps({"session_id": SID}))
+    assert "will send /know" in capsys.readouterr().out
+
+
+def test_hook_log_lines_never_reach_stdout(cp, capsys, monkeypatch):
+    def noisy(sid, budget):
+        cp.A.log("bundle: something failed")
+        return "ctx"
+    monkeypatch.setattr(cp.A, "log", lambda m: print(m))
+    monkeypatch.setattr(cp, "hook_context", noisy)
+    cp.hook_main(SimpleNamespace(**cp.CP_DEFAULTS), "sessionstart", json.dumps({"session_id": SID}))
+    json.loads(capsys.readouterr().out)          # still pure JSON
+
+
+def test_post_compact_skips_own_compact_and_nothing_new(cp, tmp_path, monkeypatch):
+    monkeypatch.setattr(cp.A, "summarize", lambda c, j: pytest.fail("must not summarize"))
+    c = SimpleNamespace(**{**vars(cfg()), **cp.CP_DEFAULTS, "mode": "capture", "model": "sonnet"})
+    cp.mark_compacting(SID, True)
+    assert cp.post_compact(c, SID) == 0
+    cp.mark_compacting(SID, False)
+    p = tx(tmp_path, SID, TWO)
+    os.utime(p, (1_700_000_000,) * 2)
+    cp.A.append_ledger({"session_id": SID, "status": "ok", "pass": 1,
+                        "watermark": "2026-12-01T10:05:00Z", "result": "a:session/x"})
+    assert cp.post_compact(c, SID) == 0

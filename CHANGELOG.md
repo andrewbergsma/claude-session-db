@@ -19,6 +19,39 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.35.0] - 2026-12-01
+
+### Changed
+
+- Checkpoint trigger is idle, not a 2 h interval: any live session idle >= 30 min
+  (`--checkpoint-idle-min`) since its last user/assistant turn with new prompts since
+  its last pass. `com.claude-session-db.autosummary` now ticks every 600 s
+  (StartInterval); the idle-transcript fallback still runs at most every 55 min
+  (`--fallback-every-min`, `fallback_last_run`).
+- The bundle budget is an absolute ceiling: packing targets 85% of
+  `--checkpoint-budget-tokens` (80K) minus the typed line's overhead; a summary larger
+  than that goes path-only instead of loading anyway. Newest pass first.
+- `/know` line and hook text say: load only these refs, do not hydrate related entries.
+- `resolve_kmcp_dsn` no longer derives the knowledge DSN from the archive DSN (the
+  archive is on home01, `knowledge` on studio): `--kmcp-dsn`, else
+  `$KMCP_DATABASE_URL`, else `KmcpDsnMissing` with a clear message.
+
+### Added
+
+- Hooks under `hooks/` (bash, executable): `csd-precompact` (compact instructions,
+  <= 9.5K chars, instant: rules, git branch/worktree, cached bundle refs),
+  `csd-postcompact` (detaches `--post-compact SID`, returns at once; does nothing
+  after this job's own compact or when nothing is new since the last pass) and
+  `csd-sessionstart-compact` (`hookSpecificOutput.additionalContext`, <= 9K chars;
+  defers to the checkpoint's own `/know` while it is compacting).
+- `--checkpoint-inject SID`: compact + `/know` one live tmux session whose latest pass
+  is stamped and has no prompts since (operator path, same safety gates).
+
+### Fixed
+
+- A compaction's summary record (`isCompactSummary`) counted as a real prompt, so
+  every compact (ours or native) looked like new work.
+
 ## [3.34.1] - 2026-12-01
 
 ### Fixed

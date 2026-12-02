@@ -1,0 +1,12 @@
+#!/bin/bash
+# PostCompact hook: queue an async csd summary of what the compaction folded away; returns at once.
+# Docs: kmcp claude_session_db:reference/autosummary
+[ "${CSD_AUTOSUMMARY:-}" = "1" ] && exit 0
+sid=$(/usr/bin/python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("session_id",""))
+except Exception: pass')
+[[ "$sid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || exit 0
+nohup /Users/andrew/.local/libexec/claude-session-db-autosummary --post-compact "$sid" \
+  >>"$HOME/Library/Logs/com.claude-session-db.autosummary.log" 2>&1 </dev/null &
+disown
+exit 0

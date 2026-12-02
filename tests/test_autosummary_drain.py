@@ -158,3 +158,15 @@ def test_not_covered_when_prompts_follow_the_watermark(auto, tmp_path):
     recs = [{"status": "ok", "pass": 1, "result": "a:session/x/one", "watermark": "2026-11-26T12:00:00Z"}]
     assert auto.covered_by(SimpleNamespace(min_delta_prompts=1), path, recs) is None
     assert auto.covered_by(SimpleNamespace(min_delta_prompts=1), path, []) is None
+
+
+def test_restamp_always_runs_mark_summarized(auto, monkeypatch):
+    calls = []
+    monkeypatch.setattr(auto, "ingest_session", lambda sid: True)
+    monkeypatch.setattr(auto, "csd_db", lambda args, timeout=600: calls.append(args) or
+                        SimpleNamespace(returncode=0, stdout="", stderr=""))
+    d = auto.Drain(SimpleNamespace(), [], set())
+    d.cp = SimpleNamespace(stamp_confirmed=lambda sid, n, ref: True,
+                           ensure_stamp=lambda *a: pytest.fail("ensure_stamp skips a known pass"))
+    assert d.restamp(SID, 3, "a:session/x/y")
+    assert calls == [["mark-summarized", SID, "--app", "a", "--path", "session/x/y", "--pass", "3"]]

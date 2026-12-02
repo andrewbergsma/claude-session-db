@@ -299,6 +299,53 @@ def fetch_kmcp_session_map(
     return seen, sorted(collisions, key=lambda c: -c.entries), natkey_unique
 
 
+def fetch_kmcp_claims(kmcp_dsn: str) -> dict[str, set[tuple[str, str]]]:
+    """session_id -> every (application, path) whose content.session_id is it."""
+    out: dict[str, set[tuple[str, str]]] = {}
+    with psycopg.connect(kmcp_dsn) as conn:
+        for app, path, sid in conn.execute(
+                "SELECT application, path, lower(content->>'session_id') FROM entries "
+                "WHERE entity_type = 'session' AND content->>'session_id' IS NOT NULL"):
+            out.setdefault(sid, set()).add((app, path))
+    return out
+
+
+# A real prompt, the same rule as scripts/autosummary.py is_real_prompt_text: a user
+# record with text (string or text blocks, in prompt_text), not an injected <...>
+# wrapper, not an interrupt marker, not meta / sidechain / compaction.
+_REAL_PROMPTS_SQL = """
+    SELECT session_id, count(*) AS n FROM messages
+    WHERE session_id = ANY(%s) AND role = 'user'
+      AND NOT coalesce(is_meta, false) AND NOT coalesce(is_sidechain, false)
+      AND NOT coalesce(is_compact_summary, false)
+      AND btrim(coalesce(prompt_text, '')) <> ''
+      AND NOT starts_with(ltrim(prompt_text), '<')
+      AND NOT starts_with(ltrim(prompt_text), '[Request interrupted')
+    GROUP BY session_id
+"""
+
+
+def real_prompt_counts(archive_conn: psycopg.Connection, sids: list[str]) -> dict[str, int]:
+    if not sids:
+        return {}
+    with archive_conn.cursor() as cur:
+        cur.execute(_REAL_PROMPTS_SQL, (sids,))
+        counts = {sid: n for sid, n in cur.fetchall()}
+    return {sid: counts.get(sid, 0) for sid in sids}
+
+
+def latest_written_passes(archive_conn: psycopg.Connection) -> dict[str, tuple[str, str]]:
+    """session_id -> (application, path) of its newest written summary_passes row."""
+    with archive_conn.cursor() as cur:
+        cur.execute("""
+            SELECT DISTINCT ON (session_id) session_id, application, path
+            FROM summary_passes
+            WHERE status = 'written' AND application IS NOT NULL AND path IS NOT NULL
+            ORDER BY session_id, pass DESC
+        """)
+        return {sid: (app, path) for sid, app, path in cur.fetchall()}
+
+
 _UPSERT_SQL = """
     INSERT INTO summary_state
         (session_id, state, reason, kmcp_application, kmcp_path,
@@ -339,6 +386,12 @@ def reconcile(archive_conn: psycopg.Connection, kmcp_dsn: str,
          + (f", {len(dups)} duplicate ids" if dups else "")
          + f"; {len(natkey_map)} unique natural keys")
     stats = ReconcileStats(duplicates=dups)
+    # Ids left out of kmcp_map because several entries claim them (passes filed in
+    # another app or under another project_path): the session's own newest written
+    # pass names one of those entries, which settles it. Never a foreign entry: the
+    # stamped entry must itself carry this exact session_id.
+    claims = fetch_kmcp_claims(kmcp_dsn) if dups else {}
+    passes = latest_written_passes(archive_conn) if dups else {}
 
     with archive_conn.cursor(row_factory=dict_row) as cur:
         cur.execute("""
@@ -380,6 +433,8 @@ def reconcile(archive_conn: psycopg.Connection, kmcp_dsn: str,
 
         kmcp_hit = kmcp_map.get(sid.lower())
         via_natkey = False
+        if not kmcp_hit and passes.get(sid) and passes[sid] in claims.get(sid.lower(), ()):
+            kmcp_hit = passes[sid]
         if not kmcp_hit:
             # session_id missed — try the precise natural-key fallback, but only
             # when the key is unambiguous on both sides.
@@ -429,6 +484,17 @@ def reconcile(archive_conn: psycopg.Connection, kmcp_dsn: str,
             verdict["leaf_uuid_at_summary"] = r["prev_leaf"]
 
         upserts.append(verdict)
+
+    # The archive's user_prompt_count also counts interrupt markers and injected
+    # wrappers; recount real prompts for the would-be-pending residue only (cheap)
+    # so the gate agrees with the summarizer's eligibility floor.
+    residue = [v for v in upserts if v["state"] == "pending" and v["reason"] is None]
+    real = real_prompt_counts(archive_conn, [v["session_id"] for v in residue])
+    for v in residue:
+        if real.get(v["session_id"], 0) < MIN_REAL_PROMPTS:
+            v.update(state="not_required", reason="few_prompts")
+            stats.pending -= 1
+            stats.not_required["few_prompts"] = stats.not_required.get("few_prompts", 0) + 1
 
     emit(f"writing summary_state ({len(upserts)} rows)…")
     with archive_conn.cursor() as cur:

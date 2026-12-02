@@ -105,3 +105,10 @@ def test_rehydrate_writes_raw_records_owner_only(tmp_path):
 def test_rehydrate_refuses_an_unarchived_session(tmp_path):
     with pytest.raises(ValueError):
         session_mgmt.rehydrate_transcript(_Conn([]), SID, tmp_path / "x.jsonl")
+
+
+def test_gate_self_heal_sets_lock_timeout_without_bind_params():
+    import inspect
+    from claude_session_db import postgres
+    src = inspect.getsource(postgres.SessionArchive.ensure_gate_objects)
+    assert "lock_timeout = %s" not in src

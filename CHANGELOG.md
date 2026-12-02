@@ -19,6 +19,17 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.36.7] - 2026-12-01
+
+### Fixed
+
+- autosummary `REF_RE` accepted only `app:session/...`; older session entries at
+  `infrastructure:2026-09-23/x` or `bc_corp:clients/<c>/session/...` were not seen as
+  refs, so those sessions were never stamped from their existing entry. Any `app:path`
+  now counts.
+- `--drain`: a session that is not due but already has kmcp entries with its exact
+  session_id and no real prompts after the newest one is stamped from that entry.
+
 ## [3.36.6] - 2026-12-01
 
 ### Fixed

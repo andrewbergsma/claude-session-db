@@ -277,3 +277,22 @@ def test_reconcile_never_trusts_a_pass_naming_a_foreign_entry(monkeypatch):
     got, _ = _run(monkeypatch, [_row()], claims=claims, passes={"s1": ("z", "session/other")},
                   dups=[object()])
     assert got["s1"]["state"] == "pending"
+
+
+@pytest.mark.parametrize("res,ref", [
+    ("infrastructure:2026-09-23/studio-memory-hang", "infrastructure:2026-09-23/studio-memory-hang"),
+    ("duplicate bc_corp:clients/elford/session/2026-06-16/q", "bc_corp:clients/elford/session/2026-06-16/q"),
+    ("controltech:session/2026-05-30/x", "controltech:session/2026-05-30/x"),
+    ("none", None), ("no-kmcp", None), ("events-only", None),
+])
+def test_ref_shapes(auto, res, ref):
+    assert auto._ref({"result": res}) == ref
+
+
+def test_covered_in_kmcp(auto, tmp_path, monkeypatch):
+    path = _transcript(tmp_path, ["2026-11-26T10:00:00Z"])
+    d = auto.Drain(SimpleNamespace(min_delta_prompts=1), [], set())
+    monkeypatch.setattr(auto, "existing_summaries", lambda sid: [("a:x/one", "2026-11-26T11:00:00Z")])
+    assert d.covered_in_kmcp(SID, path) == (1, "a:x/one")
+    monkeypatch.setattr(auto, "existing_summaries", lambda sid: [("a:x/one", "2026-11-26T09:00:00Z")])
+    assert d.covered_in_kmcp(SID, path) is None

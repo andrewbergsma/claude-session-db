@@ -1022,6 +1022,36 @@ def _digest_cr(ctx: click.Context, session_ref: str, *, since: str | None,
     click.echo(digest_cr.accounting_line(stats), err=True)
 
 
+@main.command(name="rehydrate")
+@click.argument("session_id")
+@click.option("--force", is_flag=True, help="Rebuild even if a transcript is on disk.")
+@click.pass_context
+def rehydrate(ctx: click.Context, session_id: str, force: bool) -> None:
+    """Rebuild a session's JSONL from the archive when its transcript is gone.
+
+    Writes ~/.local/state/claude-session-db/rehydrated/<id>.jsonl (0600) from the
+    verbatim messages.raw records; `csd digest` then finds it as its last fallback.
+    Read-only on the archive. Prints the path; exit 1 when nothing is archived."""
+    import psycopg
+    sid = session_id.strip().lower()
+    existing = mgmt.resolve_transcript(sid, None)
+    if existing is not None and not force:
+        click.echo(str(existing))
+        return
+    dsn = ctx.obj.get("dsn")
+    if not dsn:
+        click.echo("rehydrate needs the archive (no DSN)", err=True)
+        sys.exit(1)
+    try:
+        with psycopg.connect(dsn, connect_timeout=10) as conn:
+            path, n = mgmt.rehydrate_transcript(conn, sid)
+    except ValueError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+    click.echo(str(path))
+    click.echo(f"{n} records", err=True)
+
+
 @main.command(name="summary-scope")
 @click.argument("session_ref")
 @click.option("--json", "as_json", is_flag=True, help="Emit the same facts as JSON.")

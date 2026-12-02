@@ -32,6 +32,11 @@ Classification precedence (first match wins):
   empty        — nothing happened: no user prompts, or <= EMPTY_MAX_MESSAGES.
   trivial      — too small to carry durable signal: no tool activity and only
                  a couple of prompts, or under TRIVIAL_MIN_MESSAGES total.
+  headless     — not an interactive CLI session (entrypoint is not "cli":
+                 sdk-cli / claude -p runs, Desktop): the summarizer (autosummary)
+                 only captures interactive sessions, so it never comes due.
+  few_prompts  — fewer than MIN_REAL_PROMPTS user prompts: the autosummary
+                 eligibility floor, so the gate and the worker agree.
   pending      — the residue; what `csd unsummarized` serves to the sweep.
 """
 
@@ -58,6 +63,25 @@ TRIVIAL_MAX_PROMPTS_NO_TOOLS = 2
 # Re-eval slack: a self-summarized session's transcript keeps growing for the
 # tail of the /session-summary run itself; don't flip on that noise.
 GROW_SLACK_DEFAULT = 8
+# "few_prompts": the autosummary eligibility floor (scripts/autosummary.py min_prompts).
+MIN_REAL_PROMPTS = 2
+
+
+def classify_uncaptured(session_id: str, first_prompt: Optional[str], msgs: int,
+                        prompts: int, tools: int,
+                        entrypoint: Optional[str]) -> tuple[str, Optional[str]]:
+    """(state, reason) for a session with no kmcp entry: not_required or pending."""
+    if is_meta_run(session_id, first_prompt):
+        return "not_required", "meta_run"
+    if prompts == 0 or msgs <= EMPTY_MAX_MESSAGES:
+        return "not_required", "empty"
+    if msgs < TRIVIAL_MIN_MESSAGES or (tools == 0 and prompts <= TRIVIAL_MAX_PROMPTS_NO_TOOLS):
+        return "not_required", "trivial"
+    if entrypoint != "cli":
+        return "not_required", "headless"
+    if prompts < MIN_REAL_PROMPTS:
+        return "not_required", "few_prompts"
+    return "pending", None
 
 # --- Natural-key fallback (session_id is unreliable: ~28% of kmcp session
 # entries carry none, and 100+ ids are reused across distinct entries — see
@@ -320,7 +344,7 @@ def reconcile(archive_conn: psycopg.Connection, kmcp_dsn: str,
         cur.execute("""
             SELECT s.session_id, s.first_prompt, s.message_count,
                    s.user_prompt_count, s.tool_use_count, s.last_prompt_leaf_uuid,
-                   s.cwd, s.created_at,
+                   s.cwd, s.created_at, s.entrypoint,
                    ss.state AS prev_state,
                    ss.message_count_at_summary AS prev_watermark,
                    ss.leaf_uuid_at_summary AS prev_leaf,
@@ -385,19 +409,14 @@ def reconcile(archive_conn: psycopg.Connection, kmcp_dsn: str,
                 stats.summarized += 1
                 if via_natkey:
                     stats.recovered += 1
-        elif is_meta_run(sid, r["first_prompt"]):
-            verdict.update(state="not_required", reason="meta_run")
-            stats.not_required["meta_run"] = stats.not_required.get("meta_run", 0) + 1
-        elif prompts == 0 or msgs <= EMPTY_MAX_MESSAGES:
-            verdict.update(state="not_required", reason="empty")
-            stats.not_required["empty"] = stats.not_required.get("empty", 0) + 1
-        elif msgs < TRIVIAL_MIN_MESSAGES or (
-                tools == 0 and prompts <= TRIVIAL_MAX_PROMPTS_NO_TOOLS):
-            verdict.update(state="not_required", reason="trivial")
-            stats.not_required["trivial"] = stats.not_required.get("trivial", 0) + 1
         else:
-            verdict.update(state="pending")
-            stats.pending += 1
+            state, reason = classify_uncaptured(sid, r["first_prompt"], msgs, prompts,
+                                                tools, r["entrypoint"])
+            verdict.update(state=state, reason=reason)
+            if state == "pending":
+                stats.pending += 1
+            else:
+                stats.not_required[reason] = stats.not_required.get(reason, 0) + 1
 
         # NEVER null an existing watermark. A session that was summarized once and
         # whose kmcp entry no longer resolves (moved, renamed, id restamped) still

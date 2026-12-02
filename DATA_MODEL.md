@@ -1230,7 +1230,7 @@ The pre-LLM gate for phase-4 roll-ups. **Grain** one row per session.
 |---|---|---|---|
 | `session_id` | text | no | PK; **FK** → `sessions` `ON DELETE CASCADE` |
 | `state` | text | no | CHECK `summarized` \| `not_required` \| `pending` |
-| `reason` | text | yes | CHECK `empty` \| `meta_run` \| `trivial` \| `grown` \| `natkey` |
+| `reason` | text | yes | CHECK `empty` \| `meta_run` \| `trivial` \| `grown` \| `natkey` \| `headless` \| `few_prompts` (3.36.0: entrypoint not `cli`; < 2 user prompts — the autosummary eligibility rule) |
 | `kmcp_application` / `kmcp_path` | text | yes | where the summary entry lives |
 | `message_count_at_summary` | integer | yes | re-eval watermark |
 | `leaf_uuid_at_summary` | text | yes | re-eval watermark (preferred) |

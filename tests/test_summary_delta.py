@@ -155,7 +155,7 @@ def test_uncontested_id_maps_straight_through(monkeypatch):
 def _archive_row(**kw):
     row = {"session_id": "s1", "first_prompt": "please refactor the ingest path",
            "message_count": 120, "user_prompt_count": 9, "tool_use_count": 40,
-           "last_prompt_leaf_uuid": "leaf-9", "cwd": "/w/proj",
+           "last_prompt_leaf_uuid": "leaf-9", "cwd": "/w/proj", "entrypoint": "cli",
            "created_at": datetime(2026, 7, 1, tzinfo=timezone.utc),
            "prev_state": None, "prev_watermark": None, "prev_leaf": None,
            "prev_app": None, "prev_path": None}

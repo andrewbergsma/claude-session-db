@@ -48,6 +48,10 @@ from .session_digest import load as load_jsonl
 from .session_digest import render as render_digest
 
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
+# Transcripts rebuilt from the archive (`csd rehydrate`) for sessions whose JSONL is
+# gone from disk. Owner-only: they hold verbatim prompts. Never under PROJECTS_DIR, so
+# Claude Code never sees them as resumable sessions.
+REHYDRATED_DIR = Path.home() / ".local" / "state" / "claude-session-db" / "rehydrated"
 
 # --- Tunable heuristics ------------------------------------------------------
 
@@ -103,7 +107,38 @@ def resolve_transcript(session_id: str,
         if p.exists():
             return p
     hits = sorted(PROJECTS_DIR.glob(f"*/{session_id}.jsonl"))
-    return hits[0] if hits else None
+    if hits:
+        return hits[0]
+    rehydrated = REHYDRATED_DIR / f"{session_id}.jsonl"
+    return rehydrated if rehydrated.exists() else None
+
+
+def rehydrate_transcript(conn: psycopg.Connection, session_id: str,
+                         dest: Optional[Path] = None) -> tuple[Path, int]:
+    """Rebuild a session's main JSONL from the archive's verbatim `messages.raw`.
+
+    For sessions whose transcript is gone from disk: the digest and the autosummary
+    worker read a JSONL, and `raw` is the whole record. File order: source_line,
+    then ts. Written 0600 under REHYDRATED_DIR (resolve_transcript's last fallback).
+    Returns (path, records). Raises ValueError when the archive has no raw rows."""
+    import json
+    import os
+    rows = conn.execute(
+        "SELECT raw FROM messages WHERE session_id = %s AND raw IS NOT NULL "
+        "ORDER BY source_line NULLS LAST, ts NULLS LAST, uuid", (session_id,)).fetchall()
+    if not rows:
+        raise ValueError(f"no archived records for session {session_id}")
+    dest = dest or (REHYDRATED_DIR / f"{session_id}.jsonl")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest.parent, 0o700)
+    tmp = dest.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        for (raw,) in rows:
+            rec = raw if isinstance(raw, dict) else json.loads(raw)
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    os.replace(tmp, dest)
+    return dest, len(rows)
 
 
 def resolve_session_ref(ref: str, dsn: Optional[str] = None) -> tuple[str, Optional[str]]:
@@ -128,7 +163,7 @@ def resolve_session_ref(ref: str, dsn: Optional[str] = None) -> tuple[str, Optio
                 raise ValueError(f"ambiguous session ref {ref!r}: {opts}")
         except psycopg.Error:
             pass  # DB-free fallback below
-    hits = sorted(PROJECTS_DIR.glob(f"*/{ref}*.jsonl"))
+    hits = sorted(PROJECTS_DIR.glob(f"*/{ref}*.jsonl")) or sorted(REHYDRATED_DIR.glob(f"{ref}*.jsonl"))
     sids = sorted({h.stem for h in hits})
     if len(sids) == 1:
         return sids[0], str(hits[0])

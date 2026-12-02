@@ -19,6 +19,15 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.36.4] - 2026-12-01
+
+### Fixed
+
+- `--drain`: a session already in kmcp (precheck, worker duplicate, or a covered
+  grown session) is always re-stamped with `mark-summarized`, then confirmed.
+  `ensure_stamp` returns early when `summary_passes` already holds the pass, which left
+  the archive's `summary_state` at `pending/grown` (canary: 2 of 2).
+
 ## [3.36.3] - 2026-12-01
 
 ### Fixed

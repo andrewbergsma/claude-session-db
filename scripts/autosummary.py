@@ -647,6 +647,18 @@ class Drain:
             self.stop.set()
             log(f"drain STOP: {why}")
 
+    def restamp(self, sid: str, n: int, ref: str) -> bool:
+        """Stamp the archive from an existing kmcp pass even when summary_passes already
+        has that row: a grown session's summary_state watermark is stale, and only
+        mark-summarized moves it (ensure_stamp alone returns early on a known pass)."""
+        app, _, path = ref.partition(":")
+        ingest_session(sid)  # best effort; a gone transcript is already archived
+        r = csd_db(["mark-summarized", sid, "--app", app, "--path", path, "--pass", str(n)])
+        if r.returncode != 0:
+            log(f"stamp {sid} pass {n}: mark-summarized exit {r.returncode}: "
+                f"{(r.stderr or r.stdout).strip()[-200:]}")
+        return self.cp.stamp_confirmed(sid, n, ref)
+
     def one(self, sid: str) -> None:
         if self.stop.is_set():
             return
@@ -671,7 +683,7 @@ class Drain:
             # stamped, so reconcile says grown): stamp it from that pass.
             n, ref = cov
             self.bump("skipped-duplicate")
-            self.bump("stamp-ok" if self.cp.ensure_stamp(sid, n, ref) else "stamp-failed")
+            self.bump("stamp-ok" if self.restamp(sid, n, ref) else "stamp-failed")
             return
         try:
             before = {ref for ref, _ in existing_summaries(sid)}
@@ -690,7 +702,7 @@ class Drain:
             if pre:  # already in kmcp, nothing new: clear the archive gate with that entry
                 self.bump("skipped-duplicate")
                 ref = _ref(pre)
-                if ref and not self.cp.ensure_stamp(sid, _pass(pre), ref):
+                if ref and not self.restamp(sid, _pass(pre), ref):
                     self.bump("stamp-failed")
                 else:
                     self.bump("stamp-ok")
@@ -700,7 +712,7 @@ class Drain:
             ref = _ref(rec)
             if str(rec.get("result") or "").startswith("duplicate"):
                 self.bump("skipped-duplicate")  # the worker's own check found it: nothing written
-                if ref and self.cp.ensure_stamp(sid, _pass(rec), ref):
+                if ref and self.restamp(sid, _pass(rec), ref):
                     self.bump("stamp-ok")
                 elif ref:
                     self.bump("stamp-failed")

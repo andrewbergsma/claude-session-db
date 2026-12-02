@@ -1,11 +1,12 @@
 """csd live checkpoint: keep LIVE Claude Code sessions summarized and lean.
 
-A mode of autosummary (scripts/autosummary.py --checkpoint; the hourly launchd run
-calls it every CHECKPOINT_INTERVAL). Per cycle:
+A mode of autosummary (scripts/autosummary.py --checkpoint; the launchd job ticks every
+600 s and runs it each tick). Per cycle:
 
   1. Candidates: live sessions in ~/.claude/sessions/<pid>.json (pid alive), never the
-     session running the job (any ancestor pid), with real user prompts newer than
-     their last pass. Non-tmux sessions (Desktop, Remote Control --sdk-url) are
+     session running the job (any ancestor pid), idle >= 30 min since their last
+     user/assistant turn, with real user prompts newer than their last pass (a
+     compaction's summary record is not a prompt). Non-tmux sessions (Desktop, Remote Control --sdk-url) are
      summarized only.
   2. Summarize out of band through autosummary's worker (model opus by default) after
      ingesting the target, then CONFIRM the pass is stamped `written` in
@@ -13,7 +14,7 @@ calls it every CHECKPOINT_INTERVAL). Per cycle:
      destroys its context.
   3. Rehydration bundle: the session's kmcp session entries (all passes) plus the
      entries they relate to (edges, resume_context, linked_entries), ordered summary >
-     open tasks > lessons > rest, loaded in full up to a token budget (chars / 4);
+     open tasks > lessons > rest, packed to 85% of an 80K-token CEILING (chars / 4);
      the remainder listed by path only, marked do-not-load.
   4. Inject (tmux only, only when safe): registry status idle AND the pane's prompt
      box empty. Send /compact, wait for the transcript's compact_boundary record and
@@ -65,9 +66,9 @@ PROMPT_CHARS = ("❯", ">")
 
 CP_DEFAULTS = dict(
     checkpoint_model="opus",
-    checkpoint_interval_min=120,
+    checkpoint_idle_min=30,
     checkpoint_max=8,
-    checkpoint_budget_tokens=80000,
+    checkpoint_budget_tokens=80000,   # absolute ceiling; packing targets BUDGET_MARGIN of it
     compact_timeout_s=900,
 )
 
@@ -178,6 +179,30 @@ def pane_of(tmux: str) -> str | None:
     return m.group(1) if m else None
 
 
+def last_turn_ts(path: Path, tail_bytes: int = 4_000_000) -> dt.datetime | None:
+    """Timestamp of the last main-chain user/assistant record (not mtime: the harness
+    appends non-turn records to an idle transcript)."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            fh.seek(max(0, size - tail_bytes))
+            data = fh.read()
+    except OSError:
+        return None
+    for raw in reversed(data.splitlines()):
+        if b'"timestamp"' not in raw or (b'"user"' not in raw and b'"assistant"' not in raw):
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if rec.get("type") in ("user", "assistant") and not rec.get("isSidechain"):
+            ts = A.parse_ts(rec.get("timestamp"))
+            if ts:
+                return ts
+    return None
+
+
 class Cand(NamedTuple):
     live: Live
     job: object        # autosummary.Job
@@ -185,8 +210,11 @@ class Cand(NamedTuple):
 
 
 def candidates(cfg, ledger=None, exclude_pids: set[int] | None = None,
-               pid_alive=_pid_alive) -> tuple[list[Cand], list[str]]:
-    """Live sessions with a pass due. Returns (due, notes on the ones left out)."""
+               pid_alive=_pid_alive, now: dt.datetime | None = None) -> tuple[list[Cand], list[str]]:
+    """Live sessions idle >= checkpoint_idle_min since their last user/assistant turn
+    with a pass due. Returns (due, notes on the ones left out)."""
+    now = now or A.now_utc()
+    idle_min = getattr(cfg, "checkpoint_idle_min", 30)
     ledger = A.read_ledger() if ledger is None else ledger
     exclude = ancestor_pids() if exclude_pids is None else exclude_pids
     work = str(A.WORK)
@@ -206,6 +234,11 @@ def candidates(cfg, ledger=None, exclude_pids: set[int] | None = None,
                  if p.parent.name not in A.SKIP_PROJECT_DIRS]
         if not paths:
             notes.append(f"{tag}: no transcript yet")
+            continue
+        last = last_turn_ts(paths[0])
+        if last is None or (now - last) < dt.timedelta(minutes=idle_min):
+            notes.append(f"{tag}: no user/assistant turn yet" if last is None else
+                         f"{tag}: idle {int((now - last).total_seconds() // 60)} min < {idle_min}")
             continue
         job = A.plan(cfg, lv.sid, paths[0], ledger.get(lv.sid, []), via="checkpoint")
         if job is None:
@@ -377,19 +410,21 @@ def classify(ref: str, meta: dict) -> str | None:
 
 
 def pack(summary: list[Ref], related: list[Ref], budget: int) -> tuple[list[Ref], list[Ref]]:
-    """Strict priority fill: the newest summary always loads; after the first ref that
-    does not fit, everything else is path-only (priority is kept, never reshuffled)."""
-    ordered = sorted(summary, key=lambda r: 0) + sorted(
-        related, key=lambda r: GROUPS.index(r.group))
+    """Strict priority fill to BUDGET_MARGIN of the ceiling `budget` (the ceiling itself
+    is never reached, estimate and line overhead included). Summaries newest first;
+    after the first ref that does not fit, everything else is path-only (priority is
+    kept, never reshuffled)."""
+    target = int(budget * BUDGET_MARGIN) - LINE_OVERHEAD_TOK
+    ordered = list(reversed(summary)) + sorted(related, key=lambda r: GROUPS.index(r.group))
     load, rest, used, spilled = [], [], 0, False
-    for i, r in enumerate(ordered):
-        must = r.group == "summary" and i == len(summary) - 1 and not load
-        if not spilled and (used + r.tokens <= budget or must):
+    for r in ordered:
+        if not spilled and used + r.tokens <= target:
             load.append(r)
             used += r.tokens
         else:
             spilled = True
             rest.append(r)
+    assert used + LINE_OVERHEAD_TOK < budget
     return load, rest
 
 
@@ -419,10 +454,33 @@ def build_bundle(sid: str, budget: int, session_refs: list[tuple[str, str]] | No
         if g:
             related.append(Ref(ref, g, tokens(meta.get("chars") or 4000)))
     load, rest = pack(summary, related, budget)
-    return {"load": load, "paths": rest, "tokens": sum(r.tokens for r in load)}
+    bundle = {"load": load, "paths": rest, "tokens": sum(r.tokens for r in load)}
+    if not A.STATE_FLAGS.get("dry"):
+        try:
+            f = cp_dir() / "bundles" / f"{sid}.json"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({"ts": A.now_utc().isoformat(),
+                                     "load": [list(r) for r in load],
+                                     "paths": [list(r) for r in rest]}))
+        except OSError:
+            pass
+    return bundle
 
 
-HOOK_MAX_CHARS = 9000  # SessionStart hook output is capped at 10,000 characters
+def cached_bundle(sid: str) -> dict | None:
+    """The last bundle built for sid (PreCompact reads this: it must be instant)."""
+    try:
+        d = json.loads((cp_dir() / "bundles" / f"{sid}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    load = [Ref(*r) for r in d.get("load", [])]
+    return {"load": load, "paths": [Ref(*r) for r in d.get("paths", [])],
+            "tokens": sum(r.tokens for r in load), "ts": d.get("ts")}
+
+
+HOOK_MAX_CHARS = 9000
+BUDGET_MARGIN = 0.85   # pack to 85% of the ceiling: chars/4 and rounded context_size undercount
+LINE_OVERHEAD_TOK = 600  # the typed /know line and the skill's own framing  # SessionStart hook output is capped at 10,000 characters
 
 
 def hook_context(sid: str, budget: int = 80000, max_chars: int = HOOK_MAX_CHARS,
@@ -435,7 +493,8 @@ def hook_context(sid: str, budget: int = 80000, max_chars: int = HOOK_MAX_CHARS,
         bundle = build_bundle(sid, budget)
     head = (f"CHECKPOINT REHYDRATION for session {sid} (csd checkpoint). This session was "
             f"compacted; its kmcp record and related entries are below.\n"
-            f"Run now: /know <the LOAD refs> (load only those; do not hydrate related).\n")
+            f"Before continuing, load the LOAD refs verbatim (kmcp get_entries, or the know "
+            f"skill); load only those and do not hydrate their related entries.\n")
     load = [f"LOAD {r.group} ~{r.tokens} tok: {r.ref}" for r in bundle["load"]]
     paths = [f"PATH-ONLY {r.group} (do not load; fetch only if needed): {r.ref}"
              for r in bundle["paths"]]
@@ -453,10 +512,11 @@ def hook_context(sid: str, budget: int = 80000, max_chars: int = HOOK_MAX_CHARS,
 def know_line(bundle: dict) -> str:
     """The one line typed after /compact (no newline: Enter would submit early)."""
     refs = " ".join(r.ref for r in bundle["load"])
-    line = f"/know {refs}"
+    line = (f"/know {refs} -- checkpoint rehydration: load ONLY these refs, verbatim; "
+            "do NOT hydrate their related entries.")
     if bundle["paths"]:
-        line += (" -- checkpoint rehydration: load ONLY the refs above. Also related, "
-                 "DO NOT LOAD; fetch only if needed: " + ", ".join(r.ref for r in bundle["paths"]))
+        line += (" Also related, DO NOT LOAD, fetch only if needed: "
+                 + ", ".join(r.ref for r in bundle["paths"]))
     return line
 
 
@@ -524,6 +584,24 @@ def compact_seen(path: Path, offset: int) -> bool:
     return False
 
 
+def mark_compacting(sid: str, on: bool) -> None:
+    f = cp_dir() / "compacting" / sid
+    if on:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(A.now_utc().isoformat())
+    else:
+        f.unlink(missing_ok=True)
+
+
+def compacting(sid: str, max_age_s: int = 1800) -> bool:
+    """True while this job's own /compact is in flight for sid."""
+    f = cp_dir() / "compacting" / sid
+    try:
+        return time.time() - f.stat().st_mtime < max_age_s
+    except OSError:
+        return False
+
+
 def log_injection(rec: dict) -> None:
     f = cp_dir() / "injections.jsonl"
     f.parent.mkdir(parents=True, exist_ok=True)
@@ -542,6 +620,7 @@ def inject_all(ready: list[tuple[Cand, dict]], timeout_s: int) -> None:
             log_injection({"session_id": lv.sid, "pane": pane, "action": "skipped", "why": why})
             continue
         offset = c.job.path.stat().st_size
+        mark_compacting(lv.sid, True)  # SessionStart(compact) hook stays quiet; /know follows
         send_line(pane, "/compact")
         A.log(f"checkpoint {lv.sid}: /compact sent to {pane}")
         log_injection({"session_id": lv.sid, "pane": pane, "action": "compact"})
@@ -557,12 +636,14 @@ def inject_all(ready: list[tuple[Cand, dict]], timeout_s: int) -> None:
                 send_line(pane, line)
                 A.log(f"checkpoint {lv.sid}: /know sent to {pane}: {len(bundle['load'])} refs "
                       f"~{bundle['tokens']} tok, {len(bundle['paths'])} path-only")
+                mark_compacting(lv.sid, False)
                 log_injection({"session_id": lv.sid, "pane": pane, "action": "know",
                                "refs": [r.ref for r in bundle["load"]],
                                "path_only": [r.ref for r in bundle["paths"]],
                                "token_estimate": bundle["tokens"]})
             elif time.time() - t0 > timeout_s:
                 A.log(f"checkpoint {lv.sid}: compact not confirmed in {timeout_s}s; /know not sent")
+                mark_compacting(lv.sid, False)
                 log_injection({"session_id": lv.sid, "pane": pane, "action": "compact-timeout"})
             else:
                 still.append((c, bundle, pane, offset, t0))
@@ -666,20 +747,146 @@ def run(cfg, dry_run: bool = False, exclude_pids: set[int] | None = None) -> int
     return 0
 
 
-def due_now(interval_min: int) -> bool:
-    f = cp_dir() / "last_run"
-    try:
-        last = A.parse_ts(f.read_text().strip())
-    except OSError:
-        return True
-    if last is None:
-        return True
-    # 5 min slack so an hourly :41 launchd tick lands every second run
-    return (A.now_utc() - last) >= dt.timedelta(minutes=interval_min - 5)
-
-
 def scheduled(cfg) -> int:
-    """Called by the hourly launchd run after its own work, under its lock."""
-    if globally_disabled() or not due_now(cfg.checkpoint_interval_min):
+    """Called by every launchd tick (600 s) after the fallback work, under its lock.
+    No interval gate: the per-session idle + new-turns test is the trigger."""
+    if globally_disabled():
         return 0
     return run(cfg)
+
+
+def inject_only(cfg, sid: str) -> int:
+    """Operator path: compact + /know ONE live session whose latest pass is already
+    stamped and that has no new prompts since it. Same safety gates as the cycle."""
+    lv = next((x for x in live_sessions() if x.sid == sid), None)
+    if lv is None or not pane_of(lv.tmux):
+        A.log(f"inject {sid}: not a live tmux session"); return 1
+    recs = [r for r in A.read_ledger().get(sid, []) if r.get("status") == "ok" and A._ref(r)]
+    if not recs:
+        A.log(f"inject {sid}: no ok pass in the ledger"); return 1
+    rec = recs[-1]
+    ref, n = A._ref(rec), int(rec.get("pass") or 1)
+    if not stamp_confirmed(sid, n, ref):
+        A.log(f"inject {sid}: pass {n} {ref} not confirmed in summary_passes; STOP"); return 1
+    path = next(p for p in A.PROJECTS.glob(f"*/{sid}.jsonl") if p.parent.name not in A.SKIP_PROJECT_DIRS)
+    wm = A.parse_ts(rec.get("watermark"))
+    info = A.inspect_transcript(path, wm, any_entrypoint=True)
+    if wm is None or info.new_prompts:
+        A.log(f"inject {sid}: {info.new_prompts} prompt(s) after the last pass; summarize first"); return 1
+    job = A.Job(sid, path, info.cwd, path.stat().st_mtime, n, None, ref, info.last_ts)
+    inject_all([(Cand(lv, job, f"inject-only pass {n}"), build_bundle(sid, cfg.checkpoint_budget_tokens))],
+               cfg.compact_timeout_s)
+    return 0
+
+
+def post_compact(cfg, sid: str) -> int:
+    """PostCompact hook entry (detached): summarize what the compaction folded away,
+    unless this job's own checkpoint compacted it (that pass is already stamped) or
+    nothing is new since the last pass. Never compacts, never types."""
+    if not A.UUID_RE.match(sid or ""):
+        return 0
+    if compacting(sid):
+        A.log(f"post-compact {sid}: our own checkpoint compact; already summarized"); return 0
+    wcfg = worker_cfg(cfg)
+    path = next((p for p in A.PROJECTS.glob(f"*/{sid}.jsonl") if p.parent.name not in A.SKIP_PROJECT_DIRS), None)
+    if path is None or A.plan(wcfg, sid, path, A.read_ledger().get(sid, []), via="post-compact") is None:
+        A.log(f"post-compact {sid}: nothing new since the last pass"); return 0
+    import fcntl
+    lock = A.LOCK.open("w")
+    deadline = time.time() + 1800
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB); break
+        except BlockingIOError:
+            if time.time() > deadline:
+                A.log(f"post-compact {sid}: lock busy 30 min; the idle checkpoint will take it"); return 0
+            time.sleep(15)
+    job = A.plan(wcfg, sid, path, A.read_ledger().get(sid, []), via="post-compact")
+    if job is None:
+        return 0
+    A.log(f"post-compact {sid}: pass {job.n}")
+    A.summarize(wcfg, job)
+    return 0
+
+
+# --- hooks ------------------------------------------------------------------------------
+
+PRECOMPACT_MAX_CHARS = 9500  # PreCompact stdout becomes the compact instructions, capped at 10K
+
+PRECOMPACT_RULES = """COMPACT INSTRUCTIONS (csd checkpoint). Write the summary so work can resume without the transcript.
+KEEP, verbatim where they are identifiers:
+- Open task ids and kmcp task refs (app:task/...), with their current status.
+- The git branch, worktree path and repo of the work in progress; open PR numbers.
+- Every decision taken, each with its rationale and who made it (owner vs agent).
+- Unfinished steps, in order, and the exact next action.
+- kmcp refs read or written (app:path), and which were written.
+- Unanswered questions to the owner, and anything awaiting confirmation.
+DROP: tool output, file contents, diffs, logs, command transcripts, search results and anything recoverable from git or kmcp by its ref."""
+
+
+def _git_facts(cwd: str) -> str:
+    if not cwd or not Path(cwd).is_dir():
+        return ""
+    out = []
+    for label, args in (("branch", ["branch", "--show-current"]),
+                        ("worktree", ["rev-parse", "--show-toplevel"])):
+        try:
+            r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=3)
+            if r.returncode == 0 and r.stdout.strip():
+                out.append(f"{label}: {r.stdout.strip()}")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return ", ".join(out)
+
+
+def precompact_text(sid: str, cwd: str = "", max_chars: int = PRECOMPACT_MAX_CHARS) -> str:
+    """Instant (no kmcp call): rules, git facts, and the refs of the last cached bundle."""
+    text = PRECOMPACT_RULES + "\n"
+    git = _git_facts(cwd)
+    if git:
+        text += f"Current {git}. Keep these.\n"
+    b = cached_bundle(sid) if A.UUID_RE.match(sid or "") else None
+    if b:
+        refs = [r.ref for r in b["load"] if r.group != "summary"] + [r.ref for r in b["paths"]]
+        tasks = [r.ref for r in b["load"] + b["paths"] if r.group == "open_task"]
+        if tasks:
+            text += "Open tasks known to kmcp for this session: " + ", ".join(tasks) + "\n"
+        if refs:
+            text += "kmcp refs related to this session (keep any you used): "
+            for ref in refs:
+                if len(text) + len(ref) + 2 > max_chars:
+                    break
+                text += ref + ", "
+            text = text.rstrip(", ") + "\n"
+    return text[:max_chars]
+
+
+def hook_main(cfg, which: str, stdin_text: str) -> int:
+    """Hook entries. Never fail the session: any error prints nothing and exits 0."""
+    if os.environ.get("CSD_AUTOSUMMARY") == "1":
+        return 0  # a headless worker: no hooks
+    try:
+        inp = json.loads(stdin_text or "{}")
+    except ValueError:
+        return 0
+    sid = str(inp.get("session_id") or "")
+    import contextlib
+    import sys
+    out = ""
+    try:
+        with contextlib.redirect_stdout(sys.stderr):  # log lines must not reach the hook output
+            if which == "precompact":
+                out = precompact_text(sid, str(inp.get("cwd") or ""))
+            elif which == "sessionstart" and A.UUID_RE.match(sid) and not globally_disabled():
+                if compacting(sid):
+                    text = ("csd checkpoint compacted this session and will send /know with the "
+                            "rehydration refs next; do not load anything until it arrives.")
+                else:
+                    text = hook_context(sid, cfg.checkpoint_budget_tokens)
+                out = json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                                         "additionalContext": text[:HOOK_MAX_CHARS]}})
+    except Exception as exc:  # noqa: BLE001
+        print(f"hook {which} {sid}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        out = ""
+    print(out, end="")
+    return 0

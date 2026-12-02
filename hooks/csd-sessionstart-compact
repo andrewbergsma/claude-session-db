@@ -1,0 +1,4 @@
+#!/bin/bash
+# SessionStart hook (matcher compact): prints hookSpecificOutput.additionalContext (<= 9K chars).
+# Docs: kmcp claude_session_db:reference/autosummary
+exec /Users/andrew/.local/libexec/claude-session-db-autosummary --hook sessionstart 2>>"$HOME/Library/Logs/com.claude-session-db.autosummary.log"

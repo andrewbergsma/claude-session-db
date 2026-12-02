@@ -105,13 +105,22 @@ _UUID_RE = re.compile(
 _SESSION_SUMMARY_RE = re.compile(r"session.summary", re.I)
 
 
+class KmcpDsnMissing(RuntimeError):
+    pass
+
+
 def resolve_kmcp_dsn(csd_dsn: str, explicit: Optional[str] = None) -> str:
-    """The kmcp `knowledge` DB lives on the same server/role as the archive —
-    swap the database name on the resolved csd DSN unless given explicitly."""
-    if explicit:
-        return explicit
-    parts = urlsplit(csd_dsn)
-    return urlunsplit(parts._replace(path="/knowledge"))
+    """The kmcp `knowledge` DB DSN: --kmcp-dsn, else $KMCP_DATABASE_URL, else a clear
+    error. Never derived from the archive DSN (3.35.0): the archive (claude_sessions)
+    is on home01 while `knowledge` is on studio's personal-prod-postgres, so the old
+    dbname swap pointed at a server that refuses it. `csd_dsn` is kept for callers."""
+    dsn = explicit or os.environ.get("KMCP_DATABASE_URL")
+    if dsn:
+        return dsn
+    raise KmcpDsnMissing(
+        "KMCP_DATABASE_URL is not set: the knowledge DB is not on the archive server, "
+        "so it is no longer derived from the archive DSN. Set it in "
+        "~/.config/claude-session-db/env or pass --kmcp-dsn.")
 
 
 def is_meta_run(session_id: str, first_prompt: Optional[str]) -> bool:

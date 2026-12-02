@@ -226,7 +226,10 @@ def inspect_transcript(path: Path, since: dt.datetime | None = None,
                 cwd = rec["cwd"]
             if rec.get("timestamp"):
                 last_ts = rec["timestamp"]
-            if rec.get("type") == "user" and not rec.get("isMeta") and not rec.get("isSidechain"):
+            if rec.get("type") == "user" and not rec.get("isMeta") and not rec.get("isSidechain") \
+                    and not rec.get("isCompactSummary") and not rec.get("isVisibleInTranscriptOnly"):
+                # a compaction's summary record is not a prompt: counting it would make
+                # every compact look like new work and re-trigger the checkpoint
                 c = (rec.get("message") or {}).get("content")
                 if isinstance(c, str) and c.strip() and not c.lstrip().startswith("<"):
                     prompts += 1
@@ -540,6 +543,14 @@ def on_close(cfg, sid: str) -> int:
     return NO_KMCP_EXIT if STATE_FLAGS["no_kmcp"] else 0
 
 
+def fallback_due(every_min: int) -> bool:
+    try:
+        last = parse_ts((STATE / "fallback_last_run").read_text().strip())
+    except OSError:
+        return True
+    return last is None or (now_utc() - last) >= dt.timedelta(minutes=every_min)
+
+
 def _checkpoint():
     """scripts/checkpoint.py bound to THIS module (one STATE_FLAGS, one ledger)."""
     import importlib.util
@@ -569,6 +580,14 @@ def main() -> int:
                          "or off / noinject with a session uuid")
     ap.add_argument("--checkpoint-hook", metavar="SID",
                     help="print the SessionStart(compact) rehydration text for SID (<= 9K chars)")
+    ap.add_argument("--checkpoint-inject", metavar="SID",
+                    help="compact + /know ONE live tmux session whose latest pass is stamped")
+    ap.add_argument("--post-compact", metavar="SID",
+                    help="PostCompact-hook entry (detached): summarize the compacted work if new")
+    ap.add_argument("--hook", choices=["precompact", "sessionstart"],
+                    help="hook entry: read the hook JSON on stdin, print the hook output")
+    ap.add_argument("--fallback-every-min", type=int, default=55,
+                    help="launchd ticks every 600 s; the idle-transcript fallback runs this often")
     ap.add_argument("--dry-run", action="store_true", help="list candidates, run nothing")
     ap.add_argument("--only", help="summarize this one session id (ignores since/idle filters); "
                                    "a summarized session gets its next continuation pass")
@@ -588,6 +607,18 @@ def main() -> int:
     if cfg.checkpoint_hook:
         print(cp.hook_context(cfg.checkpoint_hook, cfg.checkpoint_budget_tokens), end="")
         return 0
+    if cfg.hook:
+        return cp.hook_main(cfg, cfg.hook, sys.stdin.read())
+    if cfg.post_compact:
+        return cp.post_compact(cfg, cfg.post_compact)
+    if cfg.checkpoint_inject:
+        lock = LOCK.open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("previous run still active; exiting")
+            return 0
+        return cp.inject_only(cfg, cfg.checkpoint_inject)
     if cfg.on_close:
         return on_close(cfg, cfg.on_close)
     lock = LOCK.open("w")
@@ -600,7 +631,9 @@ def main() -> int:
     if cfg.checkpoint:
         return cp.run(cfg, dry_run=cfg.dry_run)
     ledger = read_ledger()
-    if cfg.only:
+    if not cfg.only and not cfg.dry_run and not fallback_due(cfg.fallback_every_min):
+        work = None  # 600 s tick: only the checkpoint this time
+    elif cfg.only:
         paths = [p for p in PROJECTS.glob(f"*/{cfg.only}.jsonl") if p.parent.name not in SKIP_PROJECT_DIRS]
         if not paths:
             log(f"no transcript for {cfg.only}")
@@ -612,6 +645,15 @@ def main() -> int:
         work = [job]
     else:
         work = candidates(cfg, ledger)
+        if not cfg.dry_run:
+            (STATE / "fallback_last_run").write_text(now_utc().isoformat() + "\n")
+    if work is None:
+        if not cfg.no_checkpoint:
+            try:
+                cp.scheduled(cfg)
+            except Exception as exc:  # noqa: BLE001
+                log(f"checkpoint failed: {type(exc).__name__}: {exc}")
+        return 0
     log(f"candidates={len(work)} max_per_run={cfg.max_per_run} model={cfg.model}")
     if cfg.dry_run:
         for j in work:

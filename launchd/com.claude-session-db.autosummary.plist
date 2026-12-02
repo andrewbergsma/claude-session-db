@@ -6,7 +6,9 @@
   <!-- Docs: kmcp claude_session_db:reference/autosummary; register row claude-session-db-autosummary -->
   <key>ProgramArguments</key>
   <array><string>/Users/andrew/.local/libexec/claude-session-db-autosummary</string></array>
-  <key>StartCalendarInterval</key><dict><key>Minute</key><integer>41</integer></dict>
+  <!-- Every 600 s: the live checkpoint (idle >= 30 min, new turns) runs each tick; the
+       idle-transcript fallback runs at most every 55 min (fallback_last_run). -->
+  <key>StartInterval</key><integer>600</integer>
   <key>RunAtLoad</key><false/>
   <key>ProcessType</key><string>Background</string>
   <key>LowPriorityIO</key><true/>

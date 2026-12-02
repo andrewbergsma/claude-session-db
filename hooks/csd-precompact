@@ -1,0 +1,4 @@
+#!/bin/bash
+# PreCompact hook (matcher manual|auto): stdout = compact instructions (<= 9.5K chars).
+# Docs: kmcp claude_session_db:reference/autosummary
+exec /Users/andrew/.local/libexec/claude-session-db-autosummary --hook precompact 2>>"$HOME/Library/Logs/com.claude-session-db.autosummary.log"

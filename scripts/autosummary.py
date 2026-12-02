@@ -56,7 +56,9 @@ CSD = "/Users/andrew/GitHub/claude-session-db/.venv/bin/csd"
 CLAUDE = str(HOME / ".local" / "bin" / "claude")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 WATERMARK_SLACK_S = 1  # same slack as session_digest --since
-REF_RE = re.compile(r"^[a-z0-9_]+:session/\S+$")
+# app:path of a session entry. Older entries live at non-session/ paths
+# (infrastructure:2026-09-23/x, bc_corp:clients/<c>/session/<d>/x); any app:path counts.
+REF_RE = re.compile(r"^[a-z0-9_]+:[A-Za-z0-9_][^\s:]*$")
 SKIP_PROJECT_DIRS = {str(WORK).replace("/", "-").replace(".", "-")}
 
 DEFAULTS = dict(
@@ -666,6 +668,21 @@ class Drain:
             self.stop.set()
             log(f"drain STOP: {why}")
 
+    def covered_in_kmcp(self, sid: str, path: Path) -> tuple[int, str] | None:
+        """(pass, app:path) when kmcp already holds entries with this exact session_id
+        and no real prompts follow the newest one's ended_at (e.g. a grown session the
+        ledger never saw, below the prompt floor for a pass of its own)."""
+        try:
+            found = existing_summaries(sid)
+        except Exception:  # noqa: BLE001
+            return None
+        if not found:
+            return None
+        ref, wm = found[-1]
+        if inspect_transcript(path, parse_ts(wm)).new_prompts >= self.cfg.min_delta_prompts:
+            return None
+        return len(found), ref
+
     def restamp(self, sid: str, n: int, ref: str) -> bool:
         """Stamp the archive from an existing kmcp pass even when summary_passes already
         has that row: a grown session's summary_state watermark is stale, and only
@@ -694,7 +711,7 @@ class Drain:
         recs = read_ledger().get(sid, [])
         job = plan(self.cfg, sid, path, recs, via="drain")
         if job is None:
-            cov = covered_by(self.cfg, path, recs)
+            cov = covered_by(self.cfg, path, recs) or self.covered_in_kmcp(sid, path)
             if cov is None:
                 self.bump("not-due")  # ledger skip/capped, or below the prompt floor
                 return

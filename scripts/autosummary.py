@@ -264,7 +264,7 @@ class Info(NamedTuple):
     prompts: int       # real user prompts in the whole transcript
     new_prompts: int   # real user prompts after `since` (== prompts when since is None)
     cwd: str
-    last_ts: str       # timestamp of the last record (the watermark a pass covers)
+    last_ts: str       # LATEST timestamp in the transcript (the watermark a pass covers)
 
 
 def inspect_transcript(path: Path, since: dt.datetime | None = None,
@@ -277,6 +277,7 @@ def inspect_transcript(path: Path, since: dt.datetime | None = None,
     interactive = False
     prompts = new_prompts = 0
     cwd = last_ts = ""
+    last_dt: dt.datetime | None = None
     with path.open("rb") as fh:
         for raw in fh:
             try:
@@ -291,8 +292,13 @@ def inspect_transcript(path: Path, since: dt.datetime | None = None,
                 return Info(False, 0, 0, "", "")
             if not cwd and rec.get("cwd"):
                 cwd = rec["cwd"]
-            if rec.get("timestamp"):
-                last_ts = rec["timestamp"]
+            # The watermark is the MAX timestamp, not the last record's: a resumed or
+            # rewound session can append records older than earlier ones (f857e895: the
+            # file ends at 14:12 after a 14:35 prompt), and a last-record watermark then
+            # sits before that prompt forever, re-running an empty pass every hour.
+            rts = parse_ts(rec.get("timestamp"))
+            if rts is not None and (last_dt is None or rts > last_dt):
+                last_dt, last_ts = rts, rec["timestamp"]
             if rec.get("type") == "user" and not rec.get("isMeta") and not rec.get("isSidechain") \
                     and not rec.get("isCompactSummary") and not rec.get("isVisibleInTranscriptOnly"):
                 # a compaction's summary record is not a prompt: counting it would make

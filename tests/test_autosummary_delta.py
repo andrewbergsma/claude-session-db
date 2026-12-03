@@ -190,3 +190,17 @@ def test_main_private_modes_under_umask_022(auto, tmp_path, monkeypatch):
     for d in (state, state / "work", state / "digests", state / "runs"):
         assert stat.S_IMODE(d.stat().st_mode) == 0o700, d
     assert stat.S_IMODE((state / "run.lock").stat().st_mode) == 0o600
+
+
+def test_out_of_order_tail_does_not_loop(auto, tmp_path):
+    """f857e895: records appended out of order (the file ends at 14:12 after a 14:35
+    prompt). The watermark must be the max timestamp, or the 14:35 prompt stays
+    'new' forever and an empty pass re-runs every hour."""
+    recs = [prompt("2026-10-08T14:12:32Z"), prompt("2026-10-08T14:35:21Z", "status"),
+            reply("2026-10-08T14:35:26Z"), reply("2026-10-08T14:12:45Z")]
+    path = transcript(tmp_path, recs, age_s=3600)
+    job = auto.plan(cfg(), SID, path, [])
+    assert job.last_ts == "2026-10-08T14:35:26Z"
+    ok = {"status": "ok", "pass": 1, "watermark": job.last_ts,
+          "ts": "2026-10-08T15:00:00Z", "result": "none"}
+    assert auto.plan(cfg(), SID, path, [ok]) is None

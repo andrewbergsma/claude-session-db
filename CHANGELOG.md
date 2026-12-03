@@ -19,6 +19,16 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.36.8] - 2026-12-03
+
+### Fixed
+
+- autosummary watermark is now the transcript's LATEST timestamp, not the last
+  record's. A resumed session can append records older than earlier ones; f857e895
+  ends at 14:12:45 after a 14:35:21 prompt, so its watermark sat before that prompt,
+  the prompt counted as new forever and an empty `none` continuation pass re-ran
+  every hour (passes 8-19, about $0.09 each).
+
 ## [3.36.7] - 2026-12-01
 
 ### Fixed

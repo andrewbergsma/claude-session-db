@@ -437,15 +437,32 @@ class SessionSync:
         needs the session row, and the sweep never takes a live or warm file.
         Never forces, never rebuilds, never runs the forced schema DDL.
         """
+        return self.sync_sessions({session_id})
+
+    def sync_sessions(self, session_ids) -> SyncStats:
+        """`sync_session` for a SET of ids, enumerating the transcripts once.
+
+        `csd reconcile-summaries` uses it to ingest every session kmcp already
+        holds a summary for but the archive lacks (a live session the sweep's
+        cold gate never takes), so the gate can stamp it. Ids with no transcript
+        on this machine simply find nothing (files_found stays 0 for them).
+        """
+        wanted = {s for s in session_ids if s}
         stats = SyncStats()
+        if not wanted:
+            return stats
         with self.archive:
             self.archive.initialize(backfill_log=self.log, force_ddl=False)
-            files = [(p, sub) for p, sub in self.enumerate_files()
-                     if (p.stem == session_id and not sub)
-                     or (sub and session_id in p.parts
-                         and p.parts[p.parts.index("subagents") - 1] == session_id)]
+            files = []
+            for p, sub in self.enumerate_files():
+                if sub:
+                    owner = p.parts[p.parts.index("subagents") - 1]
+                    if owner in wanted:
+                        files.append((p, sub, owner))
+                elif p.stem in wanted:
+                    files.append((p, sub, p.stem))
             stats.files_found = len(files)
-            for path, is_sub in files:
+            for path, is_sub, _owner in files:
                 try:
                     if self._sync_file(path, is_sub, stats, False) is True:
                         stats.files_synced += 1
@@ -459,9 +476,9 @@ class SessionSync:
                         pass
                     self.log(f"  ERROR syncing {path}: {type(e).__name__}: {e}")
                     stats.errors += 1
-            mains = [p for p, sub in files if not sub]
-            if mains:
-                self._sweep_task_outputs(session_id, mains[0].parent.name, stats)
+            for path, is_sub, owner in files:
+                if not is_sub:
+                    self._sweep_task_outputs(owner, path.parent.name, stats)
             if stats.changed_sessions:
                 self.archive.recompute_session_aggregates(stats.changed_sessions)
         return stats

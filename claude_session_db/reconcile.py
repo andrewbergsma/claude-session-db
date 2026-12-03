@@ -310,6 +310,29 @@ def fetch_kmcp_claims(kmcp_dsn: str) -> dict[str, set[tuple[str, str]]]:
     return out
 
 
+def claimed_but_unarchived(archive_conn: psycopg.Connection,
+                           kmcp_dsn: str) -> set[str]:
+    """Session ids a kmcp `session` entry claims that the archive has no row for.
+
+    The stamp gap (2026-12): `csd mark-summarized` run from inside a LIVE
+    session fails "not found in archive", because the sweep's cold gate never
+    ingests a live transcript, and reconcile only classifies archived sessions.
+    So the summary sat in kmcp, summary_state never heard of it and
+    `csd summary-scope` kept offering pass 1. `csd reconcile-summaries` ingests
+    these ids first (SessionSync.sync_sessions) so the ledger match below
+    stamps them. Only ids shaped like a session uuid are returned.
+    """
+    claimed = {sid for sid in fetch_kmcp_claims(kmcp_dsn) if _UUID_RE.fullmatch(sid)}
+    if not claimed:
+        return set()
+    with archive_conn.cursor() as cur:
+        cur.execute("SELECT lower(session_id) FROM sessions "
+                    "WHERE lower(session_id) = ANY(%s)", (sorted(claimed),))
+        have = {r[0] for r in cur.fetchall()}
+    archive_conn.commit()   # end the read txn before a sync opens its own
+    return claimed - have
+
+
 # A real prompt, the same rule as scripts/autosummary.py is_real_prompt_text: a user
 # record with text (string or text blocks, in prompt_text), not an injected <...>
 # wrapper, not an interrupt marker, not meta / sidechain / compaction.

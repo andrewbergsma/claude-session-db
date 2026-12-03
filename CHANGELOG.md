@@ -19,6 +19,23 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.36.9] - 2026-12-03
+
+### Fixed
+
+- `csd mark-summarized` on a LIVE session no longer fails "not found in archive —
+  ingest first". The sweep's cold gate never ingests a live transcript, so a
+  `/session-summary` stamping its own session had no row to stamp; summary_state
+  and summary_passes never heard of the entry and `csd summary-scope` kept
+  offering pass 1. mark-summarized now ingests that one session past the gate
+  (`SessionSync.sync_session`) and stamps again; it only errors when there is no
+  transcript on this machine.
+- `csd reconcile-summaries` first ingests every session a kmcp `session` entry
+  claims that the archive lacks (`--no-ingest-missing` to skip), so a stamp that
+  failed earlier is settled by the next reconcile instead of waiting for the
+  session to go cold. New `SessionSync.sync_sessions(ids)` enumerates once for the
+  batch.
+
 ## [3.36.8] - 2026-12-03
 
 ### Fixed

@@ -19,6 +19,22 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.36.11] - 2026-12-03
+
+### Fixed
+
+- Checkpoint rehydration no longer invites one oversized fetch. A full bundle (up to
+  ~68K tokens, ~270K chars) was offered as "load the LOAD refs verbatim (kmcp
+  get_entries, or the know skill)", while the know skill caps a `get_entries` batch at
+  ~60K chars. `load_batches()` now splits the LOAD refs, in priority order, into
+  batches of <= 60K chars by their estimates (a ref over the cap is a batch of its
+  own). The SessionStart(compact) hook text tags every LOAD line `batch i/N` and says
+  one `get_entries` call per batch; the typed `/know` line names the batches by
+  position (`1-2, 3, 4`) when there is more than one. Hook text stays <= 9K chars.
+- The typed `/know` line's PATH-ONLY tail is capped at 3,000 chars and ends
+  `(+N more)`, so a large related cluster no longer types an unbounded line into tmux.
+- (Version note: 3.36.10 is claimed by the open PR #62, `fix/precompact-honours-off-switch`.)
+
 ## [3.36.9] - 2026-12-03
 
 ### Fixed

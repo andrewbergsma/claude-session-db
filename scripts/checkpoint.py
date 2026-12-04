@@ -875,7 +875,7 @@ def hook_main(cfg, which: str, stdin_text: str) -> int:
     out = ""
     try:
         with contextlib.redirect_stdout(sys.stderr):  # log lines must not reach the hook output
-            if which == "precompact":
+            if which == "precompact" and not globally_disabled():
                 out = precompact_text(sid, str(inp.get("cwd") or ""))
             elif which == "sessionstart" and A.UUID_RE.match(sid) and not globally_disabled():
                 if compacting(sid):

@@ -284,6 +284,12 @@ def test_precompact_hook_text(cp, capsys):
     assert len(out) <= 10000 and "DROP: tool output" in out
 
 
+def test_precompact_hook_silent_when_disabled(cp, capsys, monkeypatch):
+    monkeypatch.setenv("CSD_CHECKPOINT", "0")
+    cp.hook_main(SimpleNamespace(**cp.CP_DEFAULTS), "precompact", json.dumps({"session_id": SID}))
+    assert capsys.readouterr().out == ""
+
+
 def test_sessionstart_hook_emits_additional_context(cp, capsys, monkeypatch):
     monkeypatch.setattr(cp, "hook_context", lambda sid, budget: "X" * 20000)
     c = SimpleNamespace(**cp.CP_DEFAULTS)

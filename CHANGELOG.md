@@ -19,6 +19,14 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.36.10] - 2026-12-03
+
+### Fixed
+
+- The PreCompact hook now honours the global checkpoint off switch
+  (`checkpoint/disabled` or `CSD_CHECKPOINT=0`) like the SessionStart hook does:
+  when off it prints nothing and Claude Code compacts with its default instructions.
+
 ## [3.36.9] - 2026-12-03
 
 ### Fixed

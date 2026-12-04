@@ -15,7 +15,8 @@ A mode of autosummary (scripts/autosummary.py --checkpoint; the launchd job tick
   3. Rehydration bundle: the session's kmcp session entries (all passes) plus the
      entries they relate to (edges, resume_context, linked_entries), ordered summary >
      open tasks > lessons > rest, packed to 85% of an 80K-token CEILING (chars / 4);
-     the remainder listed by path only, marked do-not-load.
+     the remainder listed by path only, marked do-not-load. LOAD refs are grouped into
+     get_entries batches of <= 60K chars (load_batches) so no single fetch overflows.
   4. Inject (tmux only, only when safe): registry status idle AND the pane's prompt
      box empty. Send /compact, wait for the transcript's compact_boundary record and
      the registry to go idle again, then send /know <refs> plus the path-only list.
@@ -478,9 +479,29 @@ def cached_bundle(sid: str) -> dict | None:
             "tokens": sum(r.tokens for r in load), "ts": d.get("ts")}
 
 
-HOOK_MAX_CHARS = 9000
+HOOK_MAX_CHARS = 9000   # SessionStart hook output is capped at 10,000 characters
 BUDGET_MARGIN = 0.85   # pack to 85% of the ceiling: chars/4 and rounded context_size undercount
-LINE_OVERHEAD_TOK = 600  # the typed /know line and the skill's own framing  # SessionStart hook output is capped at 10,000 characters
+LINE_OVERHEAD_TOK = 600  # the typed /know line and the skill's own framing
+BATCH_MAX_CHARS = 60000  # the know skill's per-get_entries ceiling (tool-output limit)
+KNOW_PATHS_MAX_CHARS = 3000  # the PATH-ONLY tail of the typed /know line
+
+
+def load_batches(load: list[Ref], max_chars: int = BATCH_MAX_CHARS) -> list[list[Ref]]:
+    """Split the LOAD refs, in priority order, into get_entries batches of <= max_chars
+    by their estimates (tokens * 4). A ref bigger than the cap is a batch on its own.
+    A whole bundle (up to ~68K tok, ~270K chars) in one call overflows the tool output."""
+    batches: list[list[Ref]] = []
+    cur, size = [], 0
+    for r in load:
+        c = r.tokens * 4
+        if cur and size + c > max_chars:
+            batches.append(cur)
+            cur, size = [], 0
+        cur.append(r)
+        size += c
+    if cur:
+        batches.append(cur)
+    return batches
 
 
 def hook_context(sid: str, budget: int = 80000, max_chars: int = HOOK_MAX_CHARS,
@@ -488,14 +509,20 @@ def hook_context(sid: str, budget: int = 80000, max_chars: int = HOOK_MAX_CHARS,
     """Text for a SessionStart(compact) hook: the ref list and a /know directive,
     never more than max_chars (the hook caps at 10K; anything longer is shown as a
     file path only). Refs that do not fit the character cap move to the path-only
-    list, then are dropped with a count."""
+    list, then are dropped with a count. LOAD refs carry their get_entries batch."""
     if bundle is None:
         bundle = build_bundle(sid, budget)
+    batches = load_batches(bundle["load"])
     head = (f"CHECKPOINT REHYDRATION for session {sid} (csd checkpoint). This session was "
             f"compacted; its kmcp record and related entries are below.\n"
-            f"Before continuing, load the LOAD refs verbatim (kmcp get_entries, or the know "
-            f"skill); load only those and do not hydrate their related entries.\n")
-    load = [f"LOAD {r.group} ~{r.tokens} tok: {r.ref}" for r in bundle["load"]]
+            f"Before continuing, load the LOAD refs verbatim, in {len(batches)} batch(es): one "
+            f"kmcp get_entries call per batch number below, in order (each <= ~"
+            f"{BATCH_MAX_CHARS // 1000}K chars by the listed sizes; never all refs in one call, "
+            f"it overflows the tool output). A batch holding one oversized ref: get_entry with "
+            f"summary:true, then sections. Load only those refs and do not hydrate their "
+            f"related entries (skip the know skill's hydrate step).\n")
+    load = [f"LOAD batch {i}/{len(batches)} {r.group} ~{r.tokens} tok: {r.ref}"
+            for i, b in enumerate(batches, 1) for r in b]
     paths = [f"PATH-ONLY {r.group} (do not load; fetch only if needed): {r.ref}"
              for r in bundle["paths"]]
     out, dropped = head, 0
@@ -509,14 +536,39 @@ def hook_context(sid: str, budget: int = 80000, max_chars: int = HOOK_MAX_CHARS,
     return out[:max_chars]
 
 
-def know_line(bundle: dict) -> str:
-    """The one line typed after /compact (no newline: Enter would submit early)."""
+def _spans(batches: list[list[Ref]]) -> str:
+    """Batches as 1-based ranges over the ordered ref list: '1-3, 4, 5-6'."""
+    out, i = [], 1
+    for b in batches:
+        j = i + len(b) - 1
+        out.append(f"{i}-{j}" if j > i else str(i))
+        i = j + 1
+    return ", ".join(out)
+
+
+def know_line(bundle: dict, paths_max_chars: int = KNOW_PATHS_MAX_CHARS) -> str:
+    """The one line typed after /compact (no newline: Enter would submit early). The
+    path-only tail is capped at paths_max_chars and ends '(+N more)'."""
     refs = " ".join(r.ref for r in bundle["load"])
+    batches = load_batches(bundle["load"])
     line = (f"/know {refs} -- checkpoint rehydration: load ONLY these refs, verbatim; "
             "do NOT hydrate their related entries.")
+    if len(batches) > 1:
+        line += (f" Fetch them in {len(batches)} get_entries calls of <= ~"
+                 f"{BATCH_MAX_CHARS // 1000}K chars, by position in that list: "
+                 f"{_spans(batches)}.")
     if bundle["paths"]:
-        line += (" Also related, DO NOT LOAD, fetch only if needed: "
-                 + ", ".join(r.ref for r in bundle["paths"]))
+        shown, used = [], 0
+        for r in bundle["paths"]:
+            add = len(r.ref) + (2 if shown else 0)
+            if used + add > paths_max_chars:
+                break
+            shown.append(r.ref)
+            used += add
+        line += " Also related, DO NOT LOAD, fetch only if needed: " + ", ".join(shown)
+        more = len(bundle["paths"]) - len(shown)
+        if more:
+            line += f" (+{more} more)"
     return line
 
 

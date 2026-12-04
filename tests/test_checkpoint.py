@@ -321,3 +321,54 @@ def test_post_compact_skips_own_compact_and_nothing_new(cp, tmp_path, monkeypatc
     cp.A.append_ledger({"session_id": SID, "status": "ok", "pass": 1,
                         "watermark": "2026-12-01T10:05:00Z", "result": "a:session/x"})
     assert cp.post_compact(c, SID) == 0
+
+
+# --- 3.36.11: batched rehydration, capped typed line --------------------------------
+
+def test_load_batches_respect_the_fetch_cap(cp):
+    R = cp.Ref
+    load = [R(f"a:k/{i}", "rest", 6000) for i in range(11)]          # 24K chars each, ~264K
+    batches = cp.load_batches(load)
+    assert [r for b in batches for r in b] == load                   # order kept, none lost
+    assert all(sum(r.tokens * 4 for r in b) <= cp.BATCH_MAX_CHARS for b in batches)
+    assert len(batches) == 6
+
+
+def test_oversized_ref_is_a_batch_of_its_own(cp):
+    R = cp.Ref
+    batches = cp.load_batches([R("a:s/p", "summary", 1000), R("a:k/big", "rest", 20000),
+                               R("a:l/x", "lesson", 500)])
+    assert [[r.ref for r in b] for b in batches] == [["a:s/p"], ["a:k/big"], ["a:l/x"]]
+
+
+def test_hook_context_tells_claude_to_batch(cp):
+    R = cp.Ref
+    load = [R(f"a:k/{i}", "rest", 6000) for i in range(11)]
+    out = cp.hook_context(SID, bundle={"load": load, "paths": [], "tokens": 66000})
+    assert "in 6 batch(es)" in out and "never all refs in one call" in out
+    assert "LOAD batch 1/6 rest ~6000 tok: a:k/0" in out
+    assert "LOAD batch 6/6 rest ~6000 tok: a:k/10" in out
+    assert "skip the know skill's hydrate step" in out and len(out) <= cp.HOOK_MAX_CHARS
+
+
+def test_know_line_names_batches_by_position(cp):
+    R = cp.Ref
+    load = [R("a:s/p", "summary", 10000), R("a:t/t", "open_task", 4000),
+            R("a:k/k", "rest", 12000), R("a:l/l", "lesson", 4000)]
+    line = cp.know_line({"load": load, "paths": [], "tokens": 30000})
+    assert "in 3 get_entries calls" in line and "1-2, 3, 4." in line and "\n" not in line
+    one = cp.know_line({"load": load[:1], "paths": [], "tokens": 10000})
+    assert "get_entries calls" not in one
+
+
+def test_know_line_caps_the_path_only_tail(cp):
+    R = cp.Ref
+    paths = [R(f"claude_session_db:knowledge/some/long/entry/path/{i:04d}", "rest", 1000)
+             for i in range(400)]
+    line = cp.know_line({"load": [R("a:s/p", "summary", 1)], "paths": paths, "tokens": 1})
+    tail = line.split("fetch only if needed: ", 1)[1]
+    assert len(tail) <= cp.KNOW_PATHS_MAX_CHARS + 20
+    shown = tail.split(" (+")[0].count(", ") + 1
+    assert tail.endswith(f" (+{400 - shown} more)") and shown < 400
+    few = cp.know_line({"load": [R("a:s/p", "summary", 1)], "paths": paths[:3], "tokens": 1})
+    assert "more)" not in few and paths[2].ref in few

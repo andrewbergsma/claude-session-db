@@ -81,7 +81,7 @@ FULL_PROMPT = """SESSION-SUMMARY WORKER — you are the worker for /session-summ
    {csd} digest {sid} --row <row-id>
    For any csd DB command (mark-summarized, query), first run in the same Bash call: set -a; source ~/.config/claude-session-db/env; set +a; unset DATABASE_URL
 3. session_id = {sid}, character-for-character (it is also the digest header). Never your own id.
-4. Trigger: uuid. {pass_line}. Degraded note: the csd archive ingest may lag, so this session may not be archived yet. If mark-summarized fails with "not found in archive", report it and do not retry. Overrides: none. project_path: {project_path}.
+4. Trigger: uuid. {pass_line}. Degraded note: mark-summarized ingests a not-yet-archived session itself; if it still fails, report it and do not retry. Overrides: none. project_path: {project_path}.
 5. Return only the Step 9 report, and end it with exactly one line:
    RESULT: <session entry app:path | events-only | none> | stamp: <ok|failed|skipped>
 """

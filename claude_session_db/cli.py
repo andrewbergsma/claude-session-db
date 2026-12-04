@@ -17,7 +17,8 @@ import click
 
 from . import __version__
 from .postgres import SessionArchive, resolve_dsn
-from .reconcile import GROW_SLACK_DEFAULT, mark_summarized, reconcile, resolve_kmcp_dsn
+from .reconcile import (GROW_SLACK_DEFAULT, claimed_but_unarchived, mark_summarized,
+                        reconcile, resolve_kmcp_dsn)
 from .sweepguard import DEFAULT_MAX_AGE_S, SweepGuard
 from .sync import DEFAULT_MIN_IDLE_S, SessionSync, live_session_ids, parse_duration
 from . import angles as angles_mod
@@ -442,6 +443,25 @@ def views(ctx: click.Context) -> None:
         click.echo(r["viewname"])
 
 
+def _ingest_claimed_sessions(dsn: str, kmcp_dsn: str) -> None:
+    """Ingest the kmcp-claimed sessions the archive lacks (see
+    reconcile.claimed_but_unarchived). Best effort: a failure here is reported
+    and the reconcile still runs on what the archive has."""
+    try:
+        with SessionArchive(dsn) as a:
+            missing = claimed_but_unarchived(a.connect(), kmcp_dsn)
+        if not missing:
+            return
+        click.echo(f"ingesting kmcp-claimed sessions missing from the archive "
+                   f"({len(missing)} ids)…")
+        stats = SessionSync(dsn=dsn).sync_sessions(missing)
+        click.echo(f"  {stats.files_synced} transcript(s) ingested"
+                   + (f", {stats.errors} error(s)" if stats.errors else ""))
+    except Exception as exc:  # noqa: BLE001 — never block the gate itself
+        click.echo(f"  ingest of missing sessions skipped: {type(exc).__name__}: {exc}",
+                   err=True)
+
+
 @main.command(name="reconcile-summaries")
 @click.option("--kmcp-dsn", envvar="KMCP_DATABASE_URL", default=None,
               help="Knowledge DB DSN (default: archive DSN with dbname swapped to 'knowledge').")
@@ -449,8 +469,13 @@ def views(ctx: click.Context) -> None:
               help=f"Messages a summarized session may grow before flipping back "
                    f"to pending (default {GROW_SLACK_DEFAULT} — absorbs the tail "
                    f"of a self-run /session-summary).")
+@click.option("--ingest-missing/--no-ingest-missing", default=True, show_default=True,
+              help="First ingest (past the cold gate) every session a kmcp summary "
+                   "claims that the archive lacks, e.g. a live session whose "
+                   "mark-summarized failed, so this run can stamp it.")
 @click.pass_context
-def reconcile_summaries(ctx: click.Context, kmcp_dsn: str | None, grow_slack: int) -> None:
+def reconcile_summaries(ctx: click.Context, kmcp_dsn: str | None, grow_slack: int,
+                        ingest_missing: bool) -> None:
     """Classify every archived session as summarized / not_required / pending.
 
     The pre-LLM gate for phase-4 roll-ups: cross-checks kmcp `session` entries
@@ -460,6 +485,8 @@ def reconcile_summaries(ctx: click.Context, kmcp_dsn: str | None, grow_slack: in
     """
     import psycopg
     dsn = ctx.obj["dsn"]
+    if ingest_missing:
+        _ingest_claimed_sessions(dsn, resolve_kmcp_dsn(dsn, kmcp_dsn))
     with SessionArchive(dsn) as a:
         try:
             if a.ensure_gate_objects():
@@ -638,7 +665,22 @@ def mark_summarized_cmd(ctx: click.Context, session_id: str, application: str,
     with SessionArchive(ctx.obj["dsn"]) as a:
         a.initialize()
         conn = a.connect()
-        row = mark_summarized(conn, session_id, application, path)
+        try:
+            row = mark_summarized(conn, session_id, application, path)
+        except ValueError:
+            # Not archived yet: a LIVE session (the sweep's cold gate never
+            # takes one) — typically /session-summary stamping its own run.
+            # Ingest just this session, past the gate, and stamp again.
+            stats = SessionSync(dsn=ctx.obj["dsn"]).sync_session(session_id)
+            if not stats.files_found:
+                raise click.ClickException(
+                    f"session {session_id} not found in archive and no transcript "
+                    f"for it on this machine — nothing to ingest")
+            try:
+                row = mark_summarized(conn, session_id, application, path)
+            except ValueError as exc:
+                raise click.ClickException(f"{exc} (ingest found {stats.files_found} "
+                                           f"file(s), {stats.errors} error(s))")
         if pass_no is not None:
             ph4.ensure_passes_table(conn)
             ph4.record_pass(conn, session_id, pass_no, application, path,

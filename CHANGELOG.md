@@ -19,6 +19,15 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.37.0] - 2026-12-22
+
+### Changed
+
+- `csd recent` leaves autosummary worker sessions (first prompt starting
+  "SESSION CAPTURE WORKER") out of the listing, so N rows are N sessions someone
+  worked in. `csd recent --all` lists them as before. Other headless sessions
+  (release sweeps, release-notes writers) still show.
+
 ## [3.36.9] - 2026-12-03
 
 ### Fixed

@@ -387,22 +387,37 @@ def stats(ctx: click.Context, exact: bool) -> None:
                        " WHERE NOT is_modelled LIMIT 5\")")
 
 
-@main.command()
-@click.argument("n", type=int, default=20)
-@click.pass_context
-def recent(ctx: click.Context, n: int) -> None:
-    """Show the N most recently modified sessions."""
-    sql = """
+# Every autosummary worker prompt (scripts/autosummary.py CAPTURE_PROMPT and
+# DELTA_PROMPT) opens with this; tests/test_recent_filter.py pins the two together.
+AUTOSUMMARY_WORKER_PREFIX = "SESSION CAPTURE WORKER"
+
+
+def recent_sql(include_workers: bool) -> str:
+    """The `csd recent` listing; autosummary worker sessions are left out by default."""
+    workers = "" if include_workers else (
+        "\n          AND NOT starts_with(coalesce(first_prompt, ''), %s)")
+    return f"""
         SELECT to_char(modified_at, 'YYYY-MM-DD HH24:MI') AS modified,
                project_name, message_count AS msgs, total_output_tokens AS out_tok,
                left(coalesce(title, first_prompt, ''), 60) AS title
         FROM v_session_overview
-        WHERE NOT is_subagent
+        WHERE NOT is_subagent{workers}
         ORDER BY modified_at DESC NULLS LAST
         LIMIT %s
     """
+
+
+@main.command()
+@click.argument("n", type=int, default=20)
+@click.option("--all", "include_workers", is_flag=True,
+              help="Include autosummary worker sessions (hidden by default).")
+@click.pass_context
+def recent(ctx: click.Context, n: int, include_workers: bool) -> None:
+    """Show the N most recently modified sessions (autosummary workers hidden)."""
+    sql = recent_sql(include_workers)
+    params = (n,) if include_workers else (AUTOSUMMARY_WORKER_PREFIX, n)
     with SessionArchive(ctx.obj["dsn"]) as a:
-        rows = a.query(sql, (n,))
+        rows = a.query(sql, params)
     for r in rows:
         click.echo(f"{r['modified']}  {str(r['project_name'] or ''):<22.22} "
                    f"{r['msgs'] or 0:>4} msg {r['out_tok'] or 0:>8,}t  {r['title']}")

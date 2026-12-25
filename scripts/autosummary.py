@@ -8,8 +8,9 @@ launchd (com.claude-session-db.autosummary). Per run:
      interactive (entrypoint "cli"), idle >= MIN_IDLE, last activity after SINCE,
      not open in a live process (~/.claude/sessions/<pid>.json), at least
      MIN_PROMPTS real user prompts, and not already in the local ledger.
-     A session already summarized is a candidate again once it was resumed: at
-     least MIN_DELTA_PROMPTS real prompts after its watermark (continuation pass).
+     A session already summarized is a candidate again (continuation pass) once
+     it has MIN_DELTA_PROMPTS real prompts after its watermark, or a substantive
+     agent-driven tail (tail_skip_reason, floor MIN_DELTA_RECORDS records).
   2. For up to MAX_PER_RUN of them (oldest first): render `csd digest --cr` to a
      file (`--since <watermark>` for a continuation), then run ONE headless
      `claude -p` as the /session-summary worker over that file. Pass N > 1 files a
@@ -40,6 +41,9 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
+from claude_session_db.session_mgmt import classify_delta, load_jsonl, tail_skip_reason
+from claude_session_db.summarize import MIN_DELTA_RECORDS
+
 HOME = Path.home()
 PROJECTS = HOME / ".claude" / "projects"
 LIVE_DIR = HOME / ".claude" / "sessions"
@@ -67,6 +71,7 @@ DEFAULTS = dict(
     max_per_run=3,
     min_prompts=2,
     min_delta_prompts=1,
+    min_delta_records=MIN_DELTA_RECORDS,  # floor for a tail with no new prompt
     model="sonnet",
     mode="capture",
     timeout_s=1500,
@@ -101,7 +106,7 @@ Reply with at most 5 lines, the last exactly: RESULT: <app:session path | none> 
 """
 
 
-DELTA_PROMPT = """SESSION CAPTURE WORKER, CONTINUATION PASS {n} (csd autosummary, capture mode). You run unattended: never ask a question; decide and report. ONE Claude Code session was already captured up to {since} (latest earlier pass: {prior}); it was then resumed. Your one job is to file a faithful record of ONLY the work after {since}. Out of scope here (a later pass owns them): searching for owner entries to patch, writing lessons, creating tasks, editing any existing entry. Keep it to about 5 turns.
+DELTA_PROMPT = """SESSION CAPTURE WORKER, CONTINUATION PASS {n} (csd autosummary, capture mode). You run unattended: never ask a question; decide and report. ONE Claude Code session was already captured up to {since} (latest earlier pass: {prior}); more work followed (a new prompt, or background-task and agent results). Your one job is to file a faithful record of ONLY the work after {since}. Out of scope here (a later pass owns them): searching for owner entries to patch, writing lessons, creating tasks, editing any existing entry. Keep it to about 5 turns.
 1. In ONE turn: ToolSearch (query "select:mcp__claude_ai_kmcp__search,mcp__claude_ai_kmcp__get_entity_schema,mcp__claude_ai_kmcp__import_entries,mcp__claude_ai_kmcp__list_entries") and Read the digest file {digest} in full. It holds ONLY the records after {since}; its "delta span:" line is the window. User prompts and assistant narration are verbatim, tool calls are one-line stubs, KMCP READ/WRITE lines are references. ToolSearch waits for a connecting server; if the kmcp tools still cannot be loaded, write nothing and reply only: RESULT: no-kmcp | stamp: skipped
 2. In ONE turn: get_entity_schema for "session" and for "event", and search kmcp (query "{sid}", entity_types ["session"], detail "full"). If a session entry other than {prior} has content.session_id exactly "{sid}" and an ended_at after the window start, a later pass already exists: write nothing and reply only: RESULT: duplicate <app:path> | stamp: skipped
 3. If the window holds no substantive work (only acknowledgements, a closing remark, a question answered with nothing done or decided), write nothing and reply only: RESULT: none | stamp: skipped
@@ -311,6 +316,16 @@ def inspect_transcript(path: Path, since: dt.datetime | None = None,
     return Info(interactive, prompts, new_prompts, cwd, last_ts)
 
 
+def pass_due(cfg, path: Path, since: dt.datetime, info: Info) -> bool:
+    """Is there work past the watermark worth a continuation pass? A new typed
+    prompt, or a substantive agent-driven tail (task notifications, background
+    results, post-compaction work) by the same test `csd summary-scope` uses."""
+    if info.new_prompts >= cfg.min_delta_prompts:
+        return True
+    floor = getattr(cfg, "min_delta_records", MIN_DELTA_RECORDS)
+    return tail_skip_reason(classify_delta(load_jsonl(path), since), floor) is None
+
+
 class Job(NamedTuple):
     sid: str
     path: Path
@@ -360,8 +375,8 @@ def plan(cfg, sid: str, path: Path, recs: list[dict], via: str = "hourly") -> Jo
                            "mtime": mtime, "via": via, "rule": PROMPT_RULE})
             return None
         return Job(sid, path, info.cwd, mtime, 1, None, None, info.last_ts)
-    # Already summarized: a continuation is due only if the session was resumed and
-    # gained real prompts past the watermark of its latest pass.
+    # Already summarized: a continuation is due only if the transcript gained work
+    # past the watermark of its latest pass (pass_due).
     latest = max(oks, key=lambda r: (parse_ts(r.get("watermark") or r.get("ts")) or
                                      dt.datetime.min.replace(tzinfo=dt.timezone.utc)))
     since = latest.get("watermark") or latest.get("ts")
@@ -372,7 +387,7 @@ def plan(cfg, sid: str, path: Path, recs: list[dict], via: str = "hourly") -> Jo
     if sum(1 for r in recs if r.get("status") == "failed" and _pass(r) == n) >= cfg.max_attempts:
         return None
     info = inspect_transcript(path, since_dt, any_entrypoint=anyep)
-    if not info.interactive or info.new_prompts < cfg.min_delta_prompts:
+    if not info.interactive or not pass_due(cfg, path, since_dt, info):
         return None
     prior = next((_ref(r) for r in reversed(oks) if _ref(r)), None)
     return Job(sid, path, info.cwd, mtime, n, since, prior, info.last_ts)
@@ -469,9 +484,10 @@ def reconcile_with_kmcp(cfg, job: Job) -> Job | None:
                    "pass": n_done, "watermark": wm})
     log(f"skip  {job.sid} pass {job.n} already in kmcp: {ref} (to {wm})")
     info = inspect_transcript(job.path, parse_ts(wm))
-    if info.new_prompts < cfg.min_delta_prompts:
+    if not pass_due(cfg, job.path, parse_ts(wm), info):
         return None
-    log(f"      {job.sid} has {info.new_prompts} prompt(s) after {wm}: continuation pass {n_done + 1}")
+    log(f"      {job.sid} has {info.new_prompts} prompt(s) and more work after {wm}: "
+        f"continuation pass {n_done + 1}")
     return job._replace(n=n_done + 1, since=wm, prior=ref, last_ts=info.last_ts, cwd=info.cwd or job.cwd)
 
 
@@ -632,7 +648,7 @@ def transcript_for(sid: str) -> tuple[Path | None, bool]:
 
 def covered_by(cfg, path: Path, recs: list[dict]) -> tuple[int, str] | None:
     """(pass, app:path) of the latest ok pass when it covers the transcript to its end
-    (no real prompts after its watermark); None when anything is still due or the
+    (nothing due after its watermark); None when anything is still due or the
     latest ok pass names no entry."""
     oks = [r for r in recs if r.get("status") == "ok"]
     if not oks:
@@ -643,7 +659,7 @@ def covered_by(cfg, path: Path, recs: list[dict]) -> tuple[int, str] | None:
     wm = parse_ts(latest.get("watermark") or latest.get("ts"))
     if not with_ref or wm is None:
         return None
-    if inspect_transcript(path, wm).new_prompts >= cfg.min_delta_prompts:
+    if pass_due(cfg, path, wm, inspect_transcript(path, wm)):
         return None
     best = max(with_ref, key=_pass)  # the newest pass that names an entry ("none" passes do not)
     return _pass(best), _ref(best)
@@ -676,7 +692,7 @@ class Drain:
 
     def covered_in_kmcp(self, sid: str, path: Path) -> tuple[int, str] | None:
         """(pass, app:path) when kmcp already holds entries with this exact session_id
-        and no real prompts follow the newest one's ended_at (e.g. a grown session the
+        and nothing due follows the newest one's ended_at (e.g. a grown session the
         ledger never saw, below the prompt floor for a pass of its own)."""
         try:
             found = existing_summaries(sid)
@@ -685,7 +701,7 @@ class Drain:
         if not found:
             return None
         ref, wm = found[-1]
-        if inspect_transcript(path, parse_ts(wm)).new_prompts >= self.cfg.min_delta_prompts:
+        if pass_due(self.cfg, path, parse_ts(wm), inspect_transcript(path, parse_ts(wm))):
             return None
         return len(found), ref
 

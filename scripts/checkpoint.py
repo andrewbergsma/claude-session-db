@@ -771,8 +771,8 @@ def inject_only(cfg, sid: str) -> int:
     path = next(p for p in A.PROJECTS.glob(f"*/{sid}.jsonl") if p.parent.name not in A.SKIP_PROJECT_DIRS)
     wm = A.parse_ts(rec.get("watermark"))
     info = A.inspect_transcript(path, wm, any_entrypoint=True)
-    if wm is None or info.new_prompts:
-        A.log(f"inject {sid}: {info.new_prompts} prompt(s) after the last pass; summarize first"); return 1
+    if wm is None or A.pass_due(cfg, path, wm, info):
+        A.log(f"inject {sid}: work after the last pass ({info.new_prompts} prompt(s)); summarize first"); return 1
     job = A.Job(sid, path, info.cwd, path.stat().st_mtime, n, None, ref, info.last_ts)
     inject_all([(Cand(lv, job, f"inject-only pass {n}"), build_bundle(sid, cfg.checkpoint_budget_tokens))],
                cfg.compact_timeout_s)

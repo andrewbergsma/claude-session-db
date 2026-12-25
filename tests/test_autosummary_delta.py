@@ -23,7 +23,8 @@ def auto(tmp_path, monkeypatch):
 
 
 def cfg(**kw):
-    base = dict(min_prompts=2, min_delta_prompts=1, max_attempts=2, dry_run=False)
+    base = dict(min_prompts=2, min_delta_prompts=1, min_delta_records=20,
+                max_attempts=2, dry_run=False)
     return SimpleNamespace(**{**base, **kw})
 
 
@@ -204,3 +205,81 @@ def test_out_of_order_tail_does_not_loop(auto, tmp_path):
     ok = {"status": "ok", "pass": 1, "watermark": job.last_ts,
           "ts": "2026-10-08T15:00:00Z", "result": "none"}
     assert auto.plan(cfg(), SID, path, [ok]) is None
+
+
+# --- agent-driven tails (no typed prompt after the watermark) ----------------------
+
+OK1 = {"status": "ok", "pass": 1, "watermark": "2026-11-26T10:05:09Z",
+       "result": "infrastructure:session/2026-11-26/x"}
+
+
+def at(i):
+    return f"2026-11-26T15:{i // 60:02d}:{i % 60:02d}Z"
+
+
+def notification(i):
+    return {"type": "user", "timestamp": at(i), "origin": {"kind": "task-notification"},
+            "message": {"content": "<task-notification>\n<task-id>a1</task-id>"}}
+
+
+def compaction(i):
+    return {"type": "user", "timestamp": at(i), "isCompactSummary": True,
+            "isVisibleInTranscriptOnly": True,
+            "message": {"content": "This session is being continued from a previous conversation."}}
+
+
+def tool_turn(i, name="Read"):
+    return {"type": "assistant", "timestamp": at(i),
+            "message": {"content": [{"type": "tool_use", "name": name, "input": {}}]}}
+
+
+def filler(start, n):
+    return [{"type": "queue-operation", "timestamp": at(start + i)} for i in range(n)]
+
+
+WORK_TAIL = [notification(0), *[tool_turn(i) for i in range(1, 10)], *filler(10, 15)]
+
+
+@pytest.mark.parametrize("tail", [WORK_TAIL, [compaction(0), *WORK_TAIL[1:]]],
+                         ids=["task-notification", "post-compaction"])
+def test_agent_driven_work_is_due_and_does_not_refire(auto, tmp_path, tail):
+    path = transcript(tmp_path, BASE + tail)
+    job = auto.plan(cfg(), SID, path, [OK1])
+    assert (job.n, job.since) == (2, OK1["watermark"])
+    done = {"status": "ok", "pass": 2, "watermark": job.last_ts, "result": "none"}
+    assert auto.plan(cfg(), SID, path, [OK1, done]) is None
+
+
+TRIVIAL = {
+    "harness-records": [{"type": "system", "subtype": s, "timestamp": at(i)}
+                        for i, s in enumerate(["away_summary", "turn_duration"] * 15)],
+    "acknowledged-notification": [notification(0), reply(at(1)), reply(at(2)), *filler(3, 30)],
+    "below-record-floor": [notification(0), tool_turn(1, "Edit")],
+    "compaction-only": [compaction(0), *filler(1, 30)],
+    "session-summary-wrap-up": [
+        {"type": "assistant", "timestamp": at(0), "message": {"content": [
+            {"type": "tool_use", "name": "Agent", "input": {"description": "Session summary worker"}}]}},
+        notification(1),
+        {"type": "assistant", "timestamp": at(2),
+         "message": {"content": [{"type": "text", "text": "report " * 500}]}},
+        *filler(3, 30)],
+}
+
+
+@pytest.mark.parametrize("name", TRIVIAL)
+def test_trivial_tail_is_not_due(auto, tmp_path, name):
+    path = transcript(tmp_path, BASE + TRIVIAL[name])
+    assert auto.plan(cfg(), SID, path, [OK1]) is None
+
+
+def test_agent_tail_is_not_covered_by_the_prior_pass(auto, tmp_path):
+    assert auto.covered_by(cfg(), transcript(tmp_path, BASE + WORK_TAIL), [OK1]) is None
+    assert auto.covered_by(cfg(), transcript(tmp_path, BASE), [OK1])[0] == 1
+
+
+def test_reconcile_keeps_an_agent_tail_after_a_hand_run_pass(auto, tmp_path, monkeypatch):
+    path = transcript(tmp_path, BASE + WORK_TAIL)
+    monkeypatch.setattr(auto, "existing_summaries",
+                        lambda sid: [("infrastructure:session/2026-11-26/self", "2026-11-26T10:05:09Z")])
+    job = auto.reconcile_with_kmcp(cfg(), auto.plan(cfg(), SID, path, []))
+    assert (job.n, job.since) == (2, "2026-11-26T10:05:09Z")

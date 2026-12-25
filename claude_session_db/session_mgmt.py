@@ -83,6 +83,10 @@ _CONFIRM_RE = re.compile(
 
 # Tool names whose post-summary presence is unambiguous new work.
 _MUTATING_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+# A tail whose only tool calls are these plus a session-summary dispatch is the
+# wrap-up of a capture, not new work.
+_CAPTURE_RE = re.compile(r"session[- ]summary", re.I)
+_CAPTURE_HOUSEKEEPING = {"ToolSearch", "TaskStop"}
 # kmcp write tools (mirror of angles._WRITE_TOOLS; kept literal to avoid an
 # import cycle with angles -> session_digest -> here).
 _KMCP_WRITE_TOOLS = {
@@ -185,6 +189,7 @@ class DeltaReport:
     watermark_ts: Optional[datetime] = None
     watermark_source: str = "none"  # leaf | count | kmcp | none
     note: str = ""
+    capture_only: bool = False  # only a session-summary wrap-up
 
     def as_dict(self) -> dict[str, Any]:
         return {"class": self.klass, "records": self.records,
@@ -231,6 +236,7 @@ def classify_delta(recs: list[dict], watermark: datetime) -> DeltaReport:
     confirm_prompts = 0
     assistant_chars = 0
     tool_names: list[str] = []
+    captures: set[int] = set()  # indexes into tool_names
     compaction = 0
 
     for rec in recs:
@@ -263,6 +269,8 @@ def classify_delta(recs: list[dict], watermark: datetime) -> DeltaReport:
                     name = b.get("name", "?")
                     tool_names.append(name)
                     inp = b.get("input", {}) or {}
+                    if _is_capture_dispatch(name, inp):
+                        captures.add(len(tool_names) - 1)
                     short = name.rsplit("__", 1)[-1]
                     if name in _MUTATING_TOOLS:
                         rep.signals.append(f"mutation:{name} "
@@ -282,6 +290,8 @@ def classify_delta(recs: list[dict], watermark: datetime) -> DeltaReport:
 
     rep.prompts = len(real_prompts) + confirm_prompts
     rep.tool_calls = len(tool_names)
+    rep.capture_only = bool(captures) and not real_prompts and all(
+        n in _CAPTURE_HOUSEKEEPING for i, n in enumerate(tool_names) if i not in captures)
     if rep.records == 0:
         rep.klass = "none"
         return rep
@@ -307,6 +317,26 @@ def classify_delta(recs: list[dict], watermark: datetime) -> DeltaReport:
     else:
         rep.klass = "none"
     return rep
+
+
+def _is_capture_dispatch(name: str, inp: dict) -> bool:
+    """The tool call a hand-run /session-summary makes to start its own worker."""
+    label = str(inp.get("skill") if name == "Skill" else inp.get("description") or "")
+    return name in ("Agent", "Task", "Skill") and bool(_CAPTURE_RE.search(label))
+
+
+def tail_skip_reason(report: DeltaReport, min_records: int) -> Optional[str]:
+    """Why this post-watermark tail is NOT worth a pass; None when it is
+    substantive. The one definition, shared by summarize._delta_gate and the
+    autosummary continuation gate: classified `real` AND at least `min_records`
+    main-chain records."""
+    if report.capture_only:
+        return f"delta is only a session-summary wrap-up ({report.records} records)"
+    if report.klass != "real":
+        return f"delta not substantive (class={report.klass}, {report.records} records)"
+    if report.records < min_records:
+        return f"delta below floor ({report.records} < {min_records} records)"
+    return None
 
 
 # Per-process cache so the web lens doesn't re-parse a 7.7MB transcript on

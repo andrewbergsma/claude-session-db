@@ -55,7 +55,7 @@ from .session_digest import load as load_jsonl
 from .session_digest import render as render_digest
 from .session_mgmt import (WATERMARK_SLACK_S, DeltaReport, _parse_ts,
                            _watermark_for, classify_delta, resolve_session_ref,
-                           resolve_transcript)
+                           resolve_transcript, tail_skip_reason)
 
 # --- Tunables (env-overridable; flags override env) --------------------------
 
@@ -379,12 +379,7 @@ def _delta_gate(row: dict[str, Any], dsn: str, kmcp_dsn: Optional[str],
                      end_ts=_last_ts_after(recs, watermark))
 
     if row.get("reason") == "grown":
-        if report.klass != "real":
-            gate.skip = (f"delta not substantive (class={report.klass}, "
-                         f"{report.records} records)")
-        elif report.records < min_delta_records:
-            gate.skip = (f"delta below floor ({report.records} < "
-                         f"{min_delta_records} records)")
+        gate.skip = tail_skip_reason(report, min_delta_records)
     elif report.records == 0:
         gate.skip = "nothing after the watermark"
     return gate

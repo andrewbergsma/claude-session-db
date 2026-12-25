@@ -19,6 +19,19 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.37.1] - 2026-12-25
+
+### Fixed
+- autosummary continuation passes no longer need a new typed prompt: a
+  substantive agent-driven tail (task notifications, background results,
+  post-compaction work) is now due, so it gets summarized on the idle fallback,
+  on close, by the checkpoint and by `--drain`. The test is the one
+  `csd summary-scope` uses (`session_mgmt.tail_skip_reason`: classified `real`
+  and >= `CSD_SUMMARIZE_MIN_DELTA_RECORDS`, default 20, records).
+- A tail that is only a hand-run `/session-summary` wrap-up (dispatch the
+  worker, relay its report) is not substantive, in the autosummary and in
+  `csd summary-scope`.
+
 ## [3.37.0] - 2026-12-22
 
 ### Changed

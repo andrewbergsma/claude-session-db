@@ -86,7 +86,7 @@ FULL_PROMPT = """SESSION-SUMMARY WORKER — you are the worker for /session-summ
    {csd} digest {sid} --row <row-id>
    For any csd DB command (mark-summarized, query), first run in the same Bash call: set -a; source ~/.config/claude-session-db/env; set +a; unset DATABASE_URL
 3. session_id = {sid}, character-for-character (it is also the digest header). Never your own id.
-4. Trigger: uuid. {pass_line}. Degraded note: mark-summarized ingests a not-yet-archived session itself; if it still fails, report it and do not retry. Overrides: none. project_path: {project_path}.
+4. Trigger: uuid. {pass_line}. Degraded note: mark-summarized ingests a not-yet-archived session itself; if it still fails, report it and do not retry. Overrides: none. Stamp with --kind full. project_path: {project_path}.
 5. Return only the Step 9 report, and end it with exactly one line:
    RESULT: <session entry app:path | events-only | none> | stamp: <ok|failed|skipped>
 """
@@ -101,7 +101,7 @@ CAPTURE_PROMPT = """SESSION CAPTURE WORKER (csd autosummary, capture mode). You 
    - One event per concrete state change or owner decision that the digest shows actually happened (merged PR, deploy, config change, kmcp entry written, decision): event/<YYYY-MM-DD>/<kebab-slug> in the same app, with summary, event_type (schema enum), details, actor "claude-code", occurred_at, scope (array). Skip events for pure Q&A. Before writing events, list_entries(application=<same app>, entity_type="event", path_prefix="event/<date>") once per date (NO trailing slash: a trailing slash returns 0 results) and skip any event the session itself already filed (its KMCP WRITE lines show them).
    - relationships on each event document: see_also to the session path.
    Never invent facts: if something is only in an unexpanded stub, say so in the summary or leave it out.
-5. Stamp (best effort): one Bash call: set -a; source ~/.config/claude-session-db/env; set +a; unset DATABASE_URL; {csd} mark-summarized {sid} --app <app> --path <session path> --pass 1. If it fails, do not retry.
+5. Stamp (best effort): one Bash call: set -a; source ~/.config/claude-session-db/env; set +a; unset DATABASE_URL; {csd} mark-summarized {sid} --app <app> --path <session path> --pass 1 --kind capture-only. If it fails, do not retry.
 Reply with at most 5 lines, the last exactly: RESULT: <app:session path | none> | stamp: <ok|failed|skipped>
 """
 
@@ -116,7 +116,7 @@ DELTA_PROMPT = """SESSION CAPTURE WORKER, CONTINUATION PASS {n} (csd autosummary
    - relationships on the session document: see_also to {prior}, description "continues {prior}, pass {n} of this session" (skip it if the prior is "unknown").
    - One event per concrete state change or owner decision that the window shows actually happened (merged PR, deploy, config change, kmcp entry written, decision): event/<YYYY-MM-DD>/<kebab-slug> in the same app, with summary, event_type (schema enum), details, actor "claude-code", occurred_at, scope (array), relationships see_also to the new session path. Skip events for pure Q&A. Before writing events, list_entries(application=<same app>, entity_type="event", path_prefix="event/<date>") once per date (NO trailing slash: a trailing slash returns 0 results) and skip any event already filed (the window's KMCP WRITE lines show them).
    Never invent facts: if something is only in an unexpanded stub, say so in the summary or leave it out.
-6. Stamp (best effort): one Bash call: set -a; source ~/.config/claude-session-db/env; set +a; unset DATABASE_URL; {csd} mark-summarized {sid} --app <app> --path <session path> --pass {n}. If it fails, do not retry.
+6. Stamp (best effort): one Bash call: set -a; source ~/.config/claude-session-db/env; set +a; unset DATABASE_URL; {csd} mark-summarized {sid} --app <app> --path <session path> --pass {n} --kind capture-only. If it fails, do not retry.
 Reply with at most 5 lines, the last exactly: RESULT: <app:session path | duplicate app:path | none> | stamp: <ok|failed|skipped>
 """
 
@@ -516,6 +516,11 @@ def ingest_session(sid: str) -> bool:
     return True
 
 
+def pass_kind(cfg) -> str:
+    """The kind of entry this job's own worker writes in cfg.mode."""
+    return "capture-only" if cfg.mode == "capture" else "full"
+
+
 def summarize(cfg, job: Job) -> tuple[bool, bool]:
     """Run one worker. Returns (keep_going, ran_worker); keep_going False on a usage limit
     or on NO_KMCP_STOP_AFTER consecutive no-kmcp replies."""
@@ -793,7 +798,7 @@ class Drain:
                     if len(new) > 1:
                         self.bump("duplicate")
                         self.halt(f"duplicate kmcp session entries for {sid}: {sorted(new)}")
-                if self.cp.ensure_stamp(sid, _pass(rec), ref):
+                if self.cp.ensure_stamp(sid, _pass(rec), ref, kind=pass_kind(self.cfg)):
                     self.bump("stamp-ok")
                 else:
                     self.bump("stamp-failed")

@@ -1244,13 +1244,15 @@ pending and self-heals. Index: `idx_summary_state_state`.
 
 Append-only ledger; also the in-flight claim. **Grain** one row per
 summarization pass. **PK** `(session_id, pass)`, `pass >= 1`; `session_id` is
-also an **FK** → `sessions` `ON DELETE CASCADE`. **Writer** `summarize.py`.
+also an **FK** → `sessions` `ON DELETE CASCADE`. **Writer** `summarize.py`
+and `csd mark-summarized` / `mark-kind`.
 **Idempotence** a new pass is a new row — this table is the one place the
 archive appends rather than upserts.
 
 Columns: `application`, `path`,
 `message_count_at_summary`, `leaf_uuid_at_summary`, `status` (CHECK
-`in_flight` \| `written` \| `failed`), `detail`, `created_at`, `updated_at`.
+`in_flight` \| `written` \| `failed`), `detail`, `kind` (`capture-only` \| `enriched`
+\| `full`; NULL = not recorded), `created_at`, `updated_at`.
 Index: `idx_summary_passes_status`.
 
 ### `summarize_attempts`

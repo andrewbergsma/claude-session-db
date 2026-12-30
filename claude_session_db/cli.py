@@ -666,9 +666,12 @@ def summarize_health(ctx: click.Context, stale_intervals: int) -> None:
 @click.option("--pass", "pass_no", type=int, default=None,
               help="Also record this as pass N in the summary_passes ledger "
                    "(use for a manually-written continuation entry).")
+@click.option("--kind", type=click.Choice(ph4.PASS_KINDS), default=None,
+              help="What the entry is, recorded on the pass row (needs --pass); "
+                   "summary-scope reports it as prior_kind.")
 @click.pass_context
 def mark_summarized_cmd(ctx: click.Context, session_id: str, application: str,
-                        path: str, pass_no: int | None) -> None:
+                        path: str, pass_no: int | None, kind: str | None) -> None:
     """Stamp a session summarized at its current message-count watermark.
 
     Call after a VERIFIED kmcp write (the entry row exists). kmcp session
@@ -677,6 +680,8 @@ def mark_summarized_cmd(ctx: click.Context, session_id: str, application: str,
     the pass in the summary_passes ledger, so a hand-written continuation counts
     against the pass ceiling and shows up beside the automatic ones.
     """
+    if kind and pass_no is None:
+        raise click.UsageError("--kind needs --pass: the kind lives on the pass row")
     with SessionArchive(ctx.obj["dsn"]) as a:
         a.initialize()
         conn = a.connect()
@@ -701,10 +706,29 @@ def mark_summarized_cmd(ctx: click.Context, session_id: str, application: str,
             ph4.record_pass(conn, session_id, pass_no, application, path,
                             row["message_count_at_summary"],
                             row["leaf_uuid_at_summary"], status="written",
-                            detail="manual mark-summarized")
+                            detail="manual mark-summarized", kind=kind)
     click.echo(f"summarized  {row['session_id']}  watermark={row['message_count_at_summary']}msg  "
                + (f"pass={pass_no}  " if pass_no is not None else "")
                + f"-> {row['kmcp_application']}:{row['kmcp_path']}")
+
+
+@main.command(name="mark-kind")
+@click.argument("session_id")
+@click.option("--app", "application", required=True, help="kmcp application of the entry.")
+@click.option("--path", required=True, help="kmcp path of the entry.")
+@click.option("--kind", type=click.Choice(ph4.PASS_KINDS), required=True)
+@click.pass_context
+def mark_kind_cmd(ctx: click.Context, session_id: str, application: str,
+                  path: str, kind: str) -> None:
+    """Record the kind of an already stamped pass. Moves no watermark.
+
+    For an enrich pass, which retags an entry in place and covers no new time."""
+    with SessionArchive(ctx.obj["dsn"]) as a:
+        a.initialize()
+        conn = a.connect()
+        ph4.ensure_passes_table(conn)
+        n = ph4.set_pass_kind(conn, session_id, application, path, kind)
+    click.echo(f"{session_id}  {application}:{path}  kind={kind}  rows={n}")
 
 
 def _fmt_idle(s: int | None) -> str:

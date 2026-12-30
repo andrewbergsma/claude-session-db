@@ -19,6 +19,12 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.39.1] - 2026-12-30
+
+### Fixed
+
+- `--mode enrich --only` stops at the named session instead of reading every other capture.
+
 ## [3.39.0] - 2026-12-30
 
 ### Added

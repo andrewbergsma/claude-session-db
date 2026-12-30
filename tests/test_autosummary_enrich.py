@@ -283,3 +283,13 @@ def test_failed_run_leaves_capture_only(en, monkeypatch, result, status):
 def test_prompt_loads_rule_w5_and_does_not_restate_it(en):
     assert "claudecode:reference/session-summary/worker" in en.PROMPT
     assert "noted-not-tasked" not in en.PROMPT and "requires_human_approval" not in en.PROMPT
+
+
+def test_only_stops_at_the_named_session(en, monkeypatch):
+    kmcp = en.kmcp(_entry(1), _entry(2), _entry(3))
+    calls = _worker(en, monkeypatch, kmcp)
+    read = []
+    inner = en.A._kcli
+    monkeypatch.setattr(en.A, "_kcli", lambda t, a: (read.append(a["path"]) if t == "get_entry" else None, inner(t, a))[1])
+    assert [p["sid"] for p in en.select(en.cfg(only="sid-3"), 3)] == ["sid-3"]
+    assert read == ["session/2026-12-30/s3"]

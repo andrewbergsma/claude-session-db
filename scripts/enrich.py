@@ -203,7 +203,7 @@ def select(cfg, n: int) -> list[dict]:
     live = A.live_session_ids()
     first, later, seen = [], [], set()
     for row in captures(since):
-        if len(first) >= n:
+        if len(first) >= n or (cfg.only and (first or later)):
             break
         ref = f"{row['application']}:{row['path']}"
         if spent(ref, cfg):

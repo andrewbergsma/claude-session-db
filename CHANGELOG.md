@@ -19,6 +19,18 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.38.0] - 2026-12-30
+
+### Added
+- `csd summary-scope` reports `prior_kind` (`capture-only`, `enriched`, `full`,
+  `unknown`) and `unenriched_passes`, in text and `--json`. The truth is the new
+  `summary_passes.kind` column, written by `csd mark-summarized --pass N --kind K`,
+  so scope time needs no kmcp call. Older rows read `unknown`: check the entry's
+  tags then.
+- `csd mark-kind` records the kind of an already stamped pass without moving
+  the watermark (for an enrich).
+- autosummary and the checkpoint stamp `--kind capture-only` (`full` in full mode).
+
 ## [3.37.1] - 2026-12-25
 
 ### Fixed

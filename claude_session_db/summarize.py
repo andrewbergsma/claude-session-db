@@ -157,6 +157,11 @@ def ensure_passes_table(conn: psycopg.Connection) -> None:
         cur.execute("SELECT to_regclass('public.summary_passes')")
         if cur.fetchone()[0] is None:
             cur.execute(SUMMARY_PASSES_DDL)
+        else:  # ALTER takes an exclusive lock, so only when the column is missing
+            cur.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = "
+                        "'public' AND table_name = 'summary_passes' AND column_name = 'kind'")
+            if cur.fetchone() is None:
+                cur.execute("ALTER TABLE summary_passes ADD COLUMN IF NOT EXISTS kind TEXT")
     conn.commit()
 
 
@@ -210,15 +215,16 @@ def record_pass(conn: psycopg.Connection, session_id: str, pass_no: int,
                 application: Optional[str] = None, path: Optional[str] = None,
                 message_count_at_summary: Optional[int] = None,
                 leaf_uuid_at_summary: Optional[str] = None,
-                status: str = "written", detail: Optional[str] = None) -> None:
+                status: str = "written", detail: Optional[str] = None,
+                kind: Optional[str] = None) -> None:
     """Settle a pass in the ledger (idempotent by (session_id, pass))."""
     with conn.cursor() as cur:
         cur.execute(
             """
             INSERT INTO summary_passes
                 (session_id, pass, application, path, message_count_at_summary,
-                 leaf_uuid_at_summary, status, detail, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())
+                 leaf_uuid_at_summary, status, detail, kind, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, now())
             ON CONFLICT (session_id, pass) DO UPDATE SET
                 application = EXCLUDED.application,
                 path = EXCLUDED.path,
@@ -226,12 +232,32 @@ def record_pass(conn: psycopg.Connection, session_id: str, pass_no: int,
                 leaf_uuid_at_summary = EXCLUDED.leaf_uuid_at_summary,
                 status = EXCLUDED.status,
                 detail = EXCLUDED.detail,
+                -- a re-stamp of the same entry keeps its recorded kind
+                kind = coalesce(EXCLUDED.kind, CASE
+                    WHEN summary_passes.path = EXCLUDED.path THEN summary_passes.kind END),
                 updated_at = now()
             """,
             (session_id, pass_no, application, path, message_count_at_summary,
-             leaf_uuid_at_summary, status, (detail or "")[:2000] or None),
+             leaf_uuid_at_summary, status, (detail or "")[:2000] or None, kind),
         )
     conn.commit()
+
+
+PASS_KINDS = ("capture-only", "enriched", "full")
+
+
+def set_pass_kind(conn: psycopg.Connection, session_id: str, application: str,
+                  path: str, kind: str) -> int:
+    """Record the kind of an ALREADY stamped pass (an enrich retags an entry in
+    place and covers no new time). Moves no watermark. Returns rows changed."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE summary_passes SET kind = %s, updated_at = now() "
+            "WHERE session_id = %s AND application = %s AND path = %s",
+            (kind, session_id, application, path))
+        n = cur.rowcount
+    conn.commit()
+    return n
 
 
 # --- Work queue ---------------------------------------------------------------
@@ -429,6 +455,11 @@ def prior_capture(sid: str, dsn: Optional[str]) -> dict[str, Any]:
                                "WHERE session_id = %s AND status = 'written'",
                                (sid,)).fetchone()
             ledger = int((hit or {}).get("p") or 0)
+            # to_jsonb so a table older than the `kind` column still reads.
+            row["passes"] = [dict(r) for r in conn.execute(
+                "SELECT sp.pass, sp.path, to_jsonb(sp) ->> 'kind' AS kind "
+                "FROM summary_passes sp WHERE session_id = %s AND status = 'written' "
+                "ORDER BY sp.pass", (sid,)).fetchall()]
     row["session_id"] = sid
     # A session captured BEFORE the ledger existed has no row for its pass 1 —
     # only a watermark. Count that capture, so its continuation is numbered
@@ -500,6 +531,23 @@ def resolve_summary_scope(sid: str, dsn: Optional[str],
     return _grade_scope(sid, dsn, kmcp_dsn, mode, prior_capture_fn)[0]
 
 
+def prior_kind(row: Optional[dict], prior_ref: Optional[str],
+               prev_pass: int) -> tuple[str, Optional[int]]:
+    """(kind of the latest prior pass, un-enriched pass count) from the archive
+    ledger. 'unknown'/None whenever a row does not record it: the caller then
+    falls back to the entry's kmcp tags."""
+    passes = (row or {}).get("passes") or []
+    if not passes:
+        return "unknown", None
+    latest = passes[-1]
+    if prior_ref and latest.get("path") != prior_ref.partition(":")[2]:
+        return "unknown", None
+    kinds = {p["pass"]: p.get("kind") for p in passes}
+    complete = all(kinds.get(n) for n in range(1, max(prev_pass, latest["pass"]) + 1))
+    count = sum(k == "capture-only" for k in kinds.values()) if complete else None
+    return latest.get("kind") or "unknown", count
+
+
 def summary_scope_report(ref: str, dsn: Optional[str] = None,
                          kmcp_dsn: Optional[str] = None,
                          mode: str = "auto") -> dict:
@@ -520,7 +568,7 @@ def summary_scope_report(ref: str, dsn: Optional[str] = None,
     except Exception as exc:  # noqa: BLE001 — an unresolved ref is not fatal
         reason = f"session ref not resolved ({exc}) — using it verbatim"
 
-    scope, gate, _row = _grade_scope(sid, dsn, kmcp_dsn, mode)
+    scope, gate, row = _grade_scope(sid, dsn, kmcp_dsn, mode)
     watermark = _iso(getattr(gate, "watermark", None)) if gate else None
     if scope["delta"]:
         kind = "delta"
@@ -533,6 +581,12 @@ def summary_scope_report(ref: str, dsn: Optional[str] = None,
     why = scope["warning"] or scope["note"]
     if kind == "full" and not prior_exists and not why:
         why = "no prior summary found"
+    if row is None:  # the archive could not be read
+        p_kind, unenriched = "unknown", None
+    elif prior_exists:
+        p_kind, unenriched = prior_kind(row, scope["prior"], scope["pass"] - 1)
+    else:
+        p_kind, unenriched = None, None
     rep = {
         "session": sid, "ref": ref, "mode": mode,
         "scope": kind, "pass": scope["pass"],
@@ -541,6 +595,8 @@ def summary_scope_report(ref: str, dsn: Optional[str] = None,
         "source": scope["source"],
         "source_label": WATERMARK_SOURCES.get(scope["source"], scope["source"]),
         "prior": scope["prior"],
+        "prior_kind": p_kind,
+        "unenriched_passes": unenriched,
         "records": scope["records"],
         "reason": " · ".join(x for x in (reason, why) if x) or None,
     }
@@ -563,6 +619,10 @@ def format_scope_report(rep: dict) -> str:
                      f"(watermark source: {rep['source_label']})")
     if rep["prior"]:
         lines.append(f"prior:   {rep['prior']}")
+    if rep.get("prior_kind"):
+        n = rep.get("unenriched_passes")
+        lines.append(f"prior_kind: {rep['prior_kind']}   un-enriched passes: "
+                     f"{'unknown' if n is None else n}")
     if rep["records"] is not None:
         lines.append(f"records: {rep['records']} after the watermark")
     if rep["scope"] == "delta" and rep["reason"]:

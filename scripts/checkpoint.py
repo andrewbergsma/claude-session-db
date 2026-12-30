@@ -273,13 +273,14 @@ def stamp_confirmed(sid: str, n: int, ref: str) -> bool:
                 and f"{row['application']}:{row['path']}" == ref)
 
 
-def ensure_stamp(sid: str, n: int, ref: str) -> bool:
+def ensure_stamp(sid: str, n: int, ref: str, kind: str | None = None) -> bool:
     """Confirm the worker's stamp; if absent, ingest + mark-summarized once ourselves."""
     if stamp_confirmed(sid, n, ref):
         return True
     app, _, path = ref.partition(":")
     A.ingest_session(sid)
-    r = A.csd_db(["mark-summarized", sid, "--app", app, "--path", path, "--pass", str(n)])
+    r = A.csd_db(["mark-summarized", sid, "--app", app, "--path", path, "--pass", str(n),
+                  *(["--kind", kind] if kind else [])])
     if r.returncode != 0:
         A.log(f"stamp {sid} pass {n}: mark-summarized exit {r.returncode}: "
               f"{(r.stderr or r.stdout).strip()[-200:]}")
@@ -731,7 +732,8 @@ def run(cfg, dry_run: bool = False, exclude_pids: set[int] | None = None) -> int
                   f"skipped); no compact")
         elif not ref:
             A.log(f"checkpoint {sid}: no new session entry ({rec.get('status')} {rec.get('result')}); no compact")
-        elif not ensure_stamp(sid, int(rec.get("pass") or c.job.n), ref):
+        elif not ensure_stamp(sid, int(rec.get("pass") or c.job.n), ref, kind=None
+                              if str(rec.get("result")).startswith("duplicate") else A.pass_kind(wcfg)):
             A.log(f"checkpoint {sid}: stamp NOT confirmed in summary_passes; STOP (no compact)")
         elif tmux_ok and not inject_off and not session_noinject(sid):
             ready.append((c, build_bundle(sid, cfg.checkpoint_budget_tokens)))

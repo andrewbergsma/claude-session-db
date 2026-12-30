@@ -920,10 +920,21 @@ CREATE TABLE IF NOT EXISTS summary_passes (
     status      TEXT NOT NULL DEFAULT 'in_flight'
                 CHECK (status IN ('in_flight', 'written', 'failed')),
     detail      TEXT,
+    -- What kind of entry this pass wrote: 'capture-only' (unattended record,
+    -- no lessons or tasks), 'enriched', 'full'. NULL = not recorded (unknown).
+    kind        TEXT,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (session_id, pass)
 );
+-- catalog-guarded: a bare ADD COLUMN IF NOT EXISTS locks before it checks
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
+                   AND table_name = 'summary_passes' AND column_name = 'kind') THEN
+        ALTER TABLE summary_passes
+            ADD COLUMN kind TEXT;
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_summary_passes_status ON summary_passes(status);
 """
 

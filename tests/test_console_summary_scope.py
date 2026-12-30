@@ -122,6 +122,9 @@ class _FakeCur:
     def fetchone(self):
         return self._row
 
+    def fetchall(self):
+        return []
+
 
 class _FakeConn:
     def __init__(self, prior, has_table, ledger):

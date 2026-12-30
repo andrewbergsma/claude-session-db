@@ -57,3 +57,54 @@ def test_no_kmcp_result_exits_nonzero(auto, tmp_path, monkeypatch):
     assert auto.summarize(cfg, job) == (False, True)
     assert auto.STATE_FLAGS["no_kmcp"] is True
     assert auto.NO_KMCP_EXIT != 0
+
+
+def test_prompts_name_the_knowledge_server_verbs(auto):
+    for raw in (auto.FULL_PROMPT, auto.CAPTURE_PROMPT, auto.DELTA_PROMPT):
+        out = auto.kmcp_prompt(raw)
+        for verb in ("fetch", "search", "list", "create", "update", "get_schema"):
+            assert f"mcp__knowledge__{verb}" in out
+
+
+def test_no_kmcp_stop_backs_off_scheduled_runs(auto, tmp_path, monkeypatch):
+    monkeypatch.setattr(auto, "STATE", tmp_path)
+    assert auto.kmcp_backoff_active() is False
+    auto.start_kmcp_backoff()
+    assert auto.kmcp_backoff_active() is True
+    later = auto.now_utc() + auto.KMCP_BACKOFF
+    monkeypatch.setattr(auto, "now_utc", lambda: later)
+    assert auto.kmcp_backoff_active() is False
+
+
+@pytest.mark.parametrize("backoff, ran", [(True, []), (False, [SID])])
+def test_scheduled_run_skips_workers_while_backing_off(auto, tmp_path, monkeypatch, backoff, ran):
+    for name in ("STATE", "WORK", "DIGESTS", "RUNS"):
+        monkeypatch.setattr(auto, name, tmp_path)
+    monkeypatch.setattr(auto, "LOCK", tmp_path / "run.lock")
+    monkeypatch.setattr(auto, "log", lambda m: None)
+    job = auto.Job(SID, tmp_path / "x.jsonl", "/repo", 0.0, 1, None, None, None)
+    monkeypatch.setattr(auto, "candidates", lambda c, l: [job])
+    seen = []
+    monkeypatch.setattr(auto, "summarize", lambda c, j: (seen.append(j.sid) or True, True))
+    if backoff:
+        auto.start_kmcp_backoff()
+    monkeypatch.setattr(auto.sys, "argv", ["autosummary", "--no-checkpoint"])
+    assert auto.main() == 0
+    assert seen == ran
+
+
+def test_checkpoint_tick_backs_off_after_one_no_kmcp(auto, tmp_path, monkeypatch):
+    for name in ("STATE", "WORK", "DIGESTS", "RUNS"):
+        monkeypatch.setattr(auto, name, tmp_path)
+    monkeypatch.setattr(auto, "LOCK", tmp_path / "run.lock")
+    monkeypatch.setattr(auto, "fallback_due", lambda m: False)  # a checkpoint-only tick
+
+    def scheduled(cfg):
+        auto.STATE_FLAGS["no_kmcp_streak"] = 1
+
+    monkeypatch.setattr(auto, "_checkpoint",
+                        lambda: SimpleNamespace(CP_DEFAULTS={}, scheduled=scheduled))
+    monkeypatch.setitem(auto.STATE_FLAGS, "no_kmcp_streak", 0)
+    monkeypatch.setattr(auto.sys, "argv", ["autosummary"])
+    assert auto.main() == 0
+    assert auto.kmcp_backoff_active() is True

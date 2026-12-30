@@ -19,6 +19,16 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.39.0] - 2026-12-30
+
+### Added
+
+- autosummary `--mode enrich`: a capped later pass over `capture-only` entries (/session-summary worker rule W5). OFF by default; `--enrich-switch on` adds it to the hourly run, `--dry-run` lists picks and writes nothing. Daily caps: 3 sessions, 10 new tasks, 3 owner decisions, and none while 10 owner decisions are unanswered; task caps are enforced by a PreToolUse hook (`scripts/enrich_gate.py`).
+
+### Fixed
+
+- the `--mode full` worker prompt points at the worker and full-flow references, where the steps now live.
+
 ## [3.38.1] - 2026-12-30
 
 ### Fixed

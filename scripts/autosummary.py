@@ -81,7 +81,7 @@ DEFAULTS = dict(
 FULL_PROMPT = """SESSION-SUMMARY WORKER — you are the worker for /session-summary. Do not invoke that skill. You run unattended under launchd (com.claude-session-db.autosummary): no human will answer, so never ask a question; decide and report.
 0. Load the kmcp tools with ToolSearch (query "select:mcp__claude_ai_kmcp__search,mcp__claude_ai_kmcp__get_entry,mcp__claude_ai_kmcp__get_entries,mcp__claude_ai_kmcp__get_entity_schema,mcp__claude_ai_kmcp__import_entries,mcp__claude_ai_kmcp__create_entry,mcp__claude_ai_kmcp__create_relationship,mcp__claude_ai_kmcp__update_entry,mcp__claude_ai_kmcp__patch_content"); ToolSearch waits for a connecting server. If they cannot be loaded, write nothing and reply only: RESULT: no-kmcp | stamp: skipped
    Then check for a duplicate: search kmcp (query "{sid}", entity_types ["session"]). If any hit's content.session_id equals {sid} exactly (get_entry to confirm), write nothing and reply only: RESULT: duplicate <app:path> | stamp: skipped
-1. Load the procedure: get_entry(application="claudecode", path="skill/session-summary", sections=["body"]), plus the entry's domain_refs_eager in ONE get_entries call (get_entries takes entries=[{{application, path}}, ...]; split each app:path ref into an object, never pass strings). Skip Step 0; start at "Worker ground rules", then Steps 1-9.
+1. Load the procedure and follow it: claudecode:reference/session-summary/worker whole, then claudecode:reference/session-summary/full-flow (get_entry, or fetch with both refs in one call).
 2. The conversation is ONLY the file {digest}. Read it. Do NOT open the raw transcript and do NOT run plain `csd digest`. Expand a stub only when it is load-bearing:
    {csd} digest {sid} --row <row-id>
    For any csd DB command (mark-summarized, query), first run in the same Bash call: set -a; source ~/.config/claude-session-db/env; set +a; unset DATABASE_URL
@@ -942,10 +942,25 @@ def _checkpoint():
     return mod
 
 
+def _enrich():
+    """scripts/enrich.py bound to THIS module."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("csd_enrich", Path(__file__).with_name("enrich.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    me = sys.modules.get(__name__)
+    if me is None:
+        g = globals()
+        me = type("_Self", (), {"__getattr__": lambda self, k: g[k]})()
+    mod.bind(me)
+    return mod
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     cp = _checkpoint()
-    for k, v in {**DEFAULTS, **cp.CP_DEFAULTS}.items():
+    en = _enrich()
+    for k, v in {**DEFAULTS, **cp.CP_DEFAULTS, **en.CAP_DEFAULTS}.items():
         ap.add_argument("--" + k.replace("_", "-"), type=type(v), default=v)
     ap.add_argument("--checkpoint", action="store_true",
                     help="run the live checkpoint now (with --dry-run: print candidates, "
@@ -976,6 +991,9 @@ def main() -> int:
                     help="--drain: never touch this session (repeatable; live ones are always excluded)")
     ap.add_argument("--only", help="summarize this one session id (ignores since/idle filters); "
                                    "a summarized session gets its next continuation pass")
+    ap.add_argument("--enrich-switch", choices=["on", "off"],
+                    help="let the hourly run do the capped enrich sweep (OFF unless the owner "
+                         "approved its cost); --mode enrich runs it by hand")
     ap.add_argument("--on-close", metavar="SID",
                     help="SessionEnd-hook entry: wait for SID's process to exit, then run its "
                          "pass 1 or its next continuation pass if one is due")
@@ -988,6 +1006,9 @@ def main() -> int:
     if cfg.checkpoint_switch:
         what, state, *rest = cfg.checkpoint_switch + [None] * 2
         print(cp.set_switch(what, rest[0] if rest else None, state == "on"))
+        return 0
+    if cfg.enrich_switch:
+        print(en.set_switch(cfg.enrich_switch == "on"))
         return 0
     if cfg.checkpoint_hook:
         print(cp.hook_context(cfg.checkpoint_hook, cfg.checkpoint_budget_tokens), end="")
@@ -1015,6 +1036,8 @@ def main() -> int:
         log("previous run still active; exiting")
         return 0
 
+    if cfg.mode == "enrich":
+        return en.sweep(cfg)
     if cfg.checkpoint:
         return cp.run(cfg, dry_run=cfg.dry_run)
     ledger = read_ledger()
@@ -1058,6 +1081,11 @@ def main() -> int:
         ran += ran_worker
         if not keep_going:
             break
+    if not cfg.only and en.switch_file().exists() and not STATE_FLAGS["no_kmcp_streak"]:
+        try:
+            en.sweep(cfg)  # after capture, under this run's lock, within the daily caps
+        except Exception as exc:  # noqa: BLE001 - the capture run's own result stands
+            log(f"enrich failed: {type(exc).__name__}: {exc}")
     if not cfg.only and not cfg.no_checkpoint and not STATE_FLAGS["no_kmcp"]:
         try:
             cp.scheduled(cfg)  # every --checkpoint-interval-min, under this run's lock

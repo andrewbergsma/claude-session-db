@@ -135,18 +135,44 @@ STATE_FLAGS = {"no_kmcp": False, "no_kmcp_streak": 0, "dry": False}
 _MUTEX = threading.Lock()  # ledger appends and STATE_FLAGS under --drain --jobs N
 NO_KMCP_EXIT = 3
 NO_KMCP_STOP_AFTER = 2
+# After such a stop, scheduled ticks start no worker for this long (each failed one
+# is billed). on-close runs are unaffected: they carry the closing session's env.
+KMCP_BACKOFF = dt.timedelta(hours=1)
+# The user-scope `knowledge` server's verbs, for hosts without the claude.ai connector.
+KNOWLEDGE_TOOLS = tuple("mcp__knowledge__" + v for v in
+                        ("fetch", "search", "list", "create", "update", "get_schema"))
 ENV_FILE = HOME / ".config" / "claude-session-db" / "env"
 
 
 def _expand_select(m: "re.Match") -> str:
     names = [n.removeprefix("mcp__claude_ai_kmcp__") for n in m.group(1).split(",") if n]
     sel = ",".join(pfx + n for pfx in KMCP_PREFIXES for n in names)
+    sel += "," + ",".join(KNOWLEDGE_TOOLS)
     return (f'ToolSearch (query "select:{sel}"; the connector may be named kmcp-personal or kmcp, '
             f'and a name that does not exist is ignored; if none load, retry once with query "kmcp")')
 
 
 def kmcp_prompt(text: str) -> str:
     return _SELECT_RE.sub(_expand_select, text)
+
+
+def start_kmcp_backoff() -> None:
+    (STATE / "no_kmcp_until").write_text((now_utc() + KMCP_BACKOFF).isoformat() + "\n")
+
+
+def kmcp_backoff_active() -> bool:
+    try:
+        until = parse_ts((STATE / "no_kmcp_until").read_text().strip())
+    except OSError:
+        return False
+    return until is not None and now_utc() < until
+
+
+def back_off_if_no_kmcp() -> None:
+    """When the run's last worker could not reach kmcp (one is enough: a tick may
+    have only one candidate)."""
+    if STATE_FLAGS["no_kmcp_streak"]:
+        start_kmcp_backoff()
 
 
 def now_utc() -> dt.datetime:
@@ -992,6 +1018,8 @@ def main() -> int:
     if cfg.checkpoint:
         return cp.run(cfg, dry_run=cfg.dry_run)
     ledger = read_ledger()
+    if not cfg.only and not cfg.dry_run and kmcp_backoff_active():
+        return 0  # no kmcp last time: nothing billed until the backoff ends
     if not cfg.only and not cfg.dry_run and not fallback_due(cfg.fallback_every_min):
         work = None  # 600 s tick: only the checkpoint this time
     elif cfg.only:
@@ -1014,6 +1042,7 @@ def main() -> int:
                 cp.scheduled(cfg)
             except Exception as exc:  # noqa: BLE001
                 log(f"checkpoint failed: {type(exc).__name__}: {exc}")
+            back_off_if_no_kmcp()
         return 0
     log(f"candidates={len(work)} max_per_run={cfg.max_per_run} model={cfg.model}")
     if cfg.dry_run:
@@ -1034,6 +1063,8 @@ def main() -> int:
             cp.scheduled(cfg)  # every --checkpoint-interval-min, under this run's lock
         except Exception as exc:  # noqa: BLE001 - the hourly run's own result stands
             log(f"checkpoint failed: {type(exc).__name__}: {exc}")
+    if not cfg.only:
+        back_off_if_no_kmcp()
     return NO_KMCP_EXIT if STATE_FLAGS["no_kmcp"] else 0
 
 

@@ -19,6 +19,13 @@ the retired SQLite era, and `csd` has been the Postgres (Gen3) front-end since
 2026-06-01 — hence the 3.x line. Releases before 3.9.0 are backfilled from git
 history and dated by their last commit.
 
+## [3.38.1] - 2026-12-30
+
+### Fixed
+
+- autosummary workers now also select the `knowledge` MCP server's verbs, not only the claude.ai connector names.
+- after a scheduled run stops because workers cannot reach kmcp, ticks start no worker for one hour (each failed worker is billed).
+
 ## [3.38.0] - 2026-12-30
 
 ### Added
